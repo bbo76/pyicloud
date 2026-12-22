@@ -1,6 +1,7 @@
 bbpb
+grpcio-tools>=1.76.0
 mypy
-prek
+prek>=0.6.1
 # pylint 4.1.x (astroid 4.3.x) misreports concrete methods as abstract, which
 # fails the lint gate on untouched files such as tests/conftest.py. Raise the
 # ceiling once the upstream inference bug is fixed.
@@ -8,10 +9,11 @@ pylint>=4.0.8,<4.1
 pylint-strict-informational
 # pytest 9.2 changes fixture typing in a way that currently breaks mypy on
 # existing tests; raise this ceiling after the typing compatibility is fixed.
-pytest<9.2
+pytest<9.3
 pytest-asyncio
 pytest-cov
 pytest-socket
 pytest-timeout
-ruff
+ruff==0.17.8
 types-requests
+yamllint==1.38.0

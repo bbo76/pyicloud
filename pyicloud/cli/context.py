@@ -20,6 +20,7 @@ from pyicloud import PyiCloudService, utils
 from pyicloud.base import resolve_cookie_directory
 from pyicloud.const import FIND_MY_APP_KEY
 from pyicloud.exceptions import (
+    PyiCloud2FARequiredException,
     PyiCloudAccountLockedException,
     PyiCloudAPIResponseException,
     PyiCloudAuthRequiredException,
@@ -27,11 +28,13 @@ from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
     PyiCloudNoTrustedNumberAvailable,
     PyiCloudServiceUnavailable,
+    PyiCloudTrustedDeviceChallengeRequiredException,
     PyiCloudTrustedDevicePromptException,
     PyiCloudTrustedDeviceVerificationException,
+    is_server_error,
 )
 from pyicloud.services.drive import DriveNode, DriveService
-from pyicloud.services.findmyiphone import AppleDevice
+from pyicloud.services.find_my import AppleDevice
 from pyicloud.ssl_context import configurable_ssl_verification
 
 from .account_index import (
@@ -361,6 +364,66 @@ class CLIState:
             raise CLIAbort("Invalid device selection.")
         return idx
 
+    def _announce_2fa_delivery(self, api: PyiCloudService) -> None:
+        """Report where the just-requested 2FA code was delivered."""
+
+        notice = getattr(api, "two_factor_delivery_notice", None)
+        if notice:
+            self.console.print(notice)
+
+        delivery_method = getattr(api, "two_factor_delivery_method", "unknown")
+        if delivery_method == "trusted_device":
+            self.console.print("Requested a 2FA prompt on your trusted Apple devices.")
+        elif delivery_method == "sms":
+            self.console.print("Requested a 2FA code by SMS.")
+
+    def _request_replacement_2fa_code(self, api: PyiCloudService) -> None:
+        """Request a fresh 2FA code following a spent challenge."""
+
+        try:
+            has_code = api.request_2fa_code()
+            if not has_code:
+                if api.two_factor_delivery_method == "security_key":
+                    raise CLIAbort(
+                        "This 2FA challenge requires a security key. "
+                        "Connect one and retry."
+                    )
+                raise CLIAbort(
+                    "Failed to request a replacement 2FA code; no code is available."
+                )
+        except PyiCloudAccountLockedException as exc:
+            raise CLIAbort(f"{exc}. Unlock it before trying again.") from exc
+        except PyiCloudConnectionException as exc:
+            raise CLIAbort(
+                f"Could not reach iCloud to request a new 2FA code: {exc}. "
+                "Check your connection and try again."
+            ) from exc
+        except PyiCloud2FARequiredException as exc:
+            raise CLIAbort(
+                f"Two-factor authentication session expired: {exc}. "
+                "Run `icloud auth login` again."
+            ) from exc
+        except PyiCloudTrustedDevicePromptException as exc:
+            raise CLIAbort("Failed to request the 2FA trusted-device prompt.") from exc
+        except PyiCloudAPIResponseException as exc:
+            # API errors can carry an auth response body; expose only the
+            # status code and keep the original error for diagnostics.
+            detail = f" ({exc.code})" if exc.code else ""
+            raise CLIAbort(
+                f"Failed to request a replacement 2FA code{detail}."
+            ) from exc
+        except OSError as exc:
+            raise CLIAbort(
+                f"Failed to access the session directory ({exc}). "
+                "Check permissions and try again."
+            ) from exc
+
+        self.console.print(
+            "The previous 2FA challenge is no longer valid; "
+            "a new code has been requested."
+        )
+        self._announce_2fa_delivery(api)
+
     def _handle_2fa(self, api: PyiCloudService) -> None:  # noqa: S3776
         """Complete Apple's HSA2 flow using a security key or code-based challenge."""
         fido2_devices = list(getattr(api, "fido2_devices", []) or [])
@@ -393,17 +456,7 @@ class CLIState:
                         "one and retry."
                     )
 
-                notice = getattr(api, "two_factor_delivery_notice", None)
-                if notice:
-                    self.console.print(notice)
-
-                delivery_method = getattr(api, "two_factor_delivery_method", "unknown")
-                if delivery_method == "trusted_device":
-                    self.console.print(
-                        "Requested a 2FA prompt on your trusted Apple devices."
-                    )
-                elif delivery_method == "sms":
-                    self.console.print("Requested a 2FA code by SMS.")
+                self._announce_2fa_delivery(api)
             except PyiCloudNoTrustedNumberAvailable as exc:
                 raise CLIAbort(
                     "Two-factor authentication requires a trusted phone number, "
@@ -424,10 +477,27 @@ class CLIState:
                 )
                 api.use_existing_trusted_device_code()
             max_attempts = 3
+            prompt_text = "Enter 2FA code"
             for attempt in range(max_attempts):
-                code = typer.prompt("Enter 2FA code")
+                code = typer.prompt(prompt_text)
                 try:
                     is_valid = api.validate_2fa_code(code)
+                except PyiCloudTrustedDeviceChallengeRequiredException:
+                    if attempt == max_attempts - 1:
+                        raise CLIAbort("Failed to verify the 2FA code.") from None
+                    self._request_replacement_2fa_code(api)
+                    prompt_text = "Enter new 2FA code"
+                    continue
+                except PyiCloudAccountLockedException as exc:
+                    raise CLIAbort(f"{exc}. Unlock it before trying again.") from exc
+                except PyiCloudConnectionException as exc:
+                    # An outage says nothing about whether the code was
+                    # accepted, so never replay it against a cleared bridge
+                    # challenge or report it as a rejected code.
+                    raise CLIAbort(
+                        f"Could not reach iCloud to verify the 2FA code: {exc}. "
+                        "Check your connection and try again."
+                    ) from exc
                 except PyiCloudTrustedDeviceVerificationException as exc:
                     raise CLIAbort(
                         "Failed to verify the 2FA trusted-device code."
@@ -440,6 +510,7 @@ class CLIState:
                 self.console.print(
                     f"Invalid 2FA code. {remaining_attempts} attempt(s) remaining."
                 )
+                prompt_text = "Re-enter 2FA code"
         if not api.is_trusted_session:
             api.trust_session()
 
@@ -514,6 +585,14 @@ class CLIState:
             raise CLIAbort(
                 f"Could not reach iCloud: {err}. Check your connection and try again."
             ) from err
+        except PyiCloudAPIResponseException as err:
+            # An Apple 5xx says nothing about the password. Keep the stored
+            # keyring entry and give a retry hint instead of blaming credentials.
+            if is_server_error(err):
+                raise CLIAbort(
+                    f"iCloud is unavailable right now: {err}. Try again later."
+                ) from err
+            raise CLIAbort(f"Could not complete login for {username}: {err}") from err
         except PyiCloudFailedLoginException as err:
             # Deliberately unlike get_login_api: a failed paused login is not
             # proof the stored password is stale, so the keyring is left alone.
@@ -570,6 +649,13 @@ class CLIState:
             raise CLIAbort(
                 f"Could not reach iCloud: {err}. Check your connection and try again."
             ) from err
+        except PyiCloudAPIResponseException as err:
+            # Keep the keyring password: an Apple outage is not a stale secret.
+            if is_server_error(err):
+                raise CLIAbort(
+                    f"iCloud is unavailable right now: {err}. Try again later."
+                ) from err
+            raise CLIAbort(f"Could not complete login for {username}: {err}") from err
         except PyiCloudFailedLoginException as err:
             if password_source == "keyring" and utils.password_exists_in_keyring(
                 username

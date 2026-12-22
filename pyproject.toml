@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries"
 ]
 keywords = ["icloud", "find-my-iphone"]
@@ -33,14 +34,25 @@ repository = "https://github.com/timlaing/pyicloud"
 
 [project.scripts]
 icloud = "pyicloud.cmdline:main"
+icloud-mcp = "pyicloud.mcp.cmdline:main"
 
 [build-system]
 requires = ["setuptools >= 77.0,< 84.3", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
-[dependency-groups]
-dev = [
-    "grpcio-tools>=1.76.0",
+# uv cache-keys: project metadata is read dynamically from the requirements
+# files and README (see [tool.setuptools.dynamic] below), so list every file
+# that feeds it; otherwise uv may reuse cached metadata after a
+# requirements-only edit (this bites the prek hooks' --with "{config_dir}[dev]"
+# overlay). Setting cache-keys replaces the defaults, hence pyproject.toml first.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "README.md" },
+    { file = "requirements.txt" },
+    { file = "requirements_dev.txt" },
+    { file = "requirements_cli.txt" },
+    { file = "requirements_mcp.txt" },
 ]
 
 [tool.setuptools]
@@ -59,7 +71,7 @@ include = ["pyicloud*"]
 [tool.setuptools.dynamic]
 readme = {file = "README.md", content-type = "text/markdown"}
 dependencies = {file = ["requirements.txt"]}
-optional-dependencies = { dev = { file = ["requirements_dev.txt", "requirements_cli.txt"] }, cli = { file = ["requirements_cli.txt"] } }
+optional-dependencies = { dev = { file = ["requirements_dev.txt", "requirements_cli.txt", "requirements_mcp.txt"] }, cli = { file = ["requirements_cli.txt"] }, mcp = { file = ["requirements_mcp.txt"] }, all = { file = ["requirements_cli.txt", "requirements_mcp.txt"] } }
 
 
 [tool.ruff]
@@ -193,10 +205,15 @@ exclude-protected = [
 # unreliable; instead enumerate the generated member names.
 generated-members = [
     "AttributeRun",
+    "ParagraphStyle",
     "StyleType",
+    "FontWeight",
     "Alignment",
     "WritingDirection",
     "NoteStoreProto",
+    "TextIdentifier",
+    "TextSubstring",
+    "TextVectorTimestamp",
     "MergableDataProto",
     "String",
     "Document",

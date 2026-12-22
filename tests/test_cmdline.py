@@ -25,6 +25,7 @@ from pyicloud.const import FIND_MY_APP_KEY
 from pyicloud.diagnostics import PROBED_SERVICES
 from pyicloud.endpoints import WEBSERVICES
 from pyicloud.exceptions import (
+    PyiCloud2FARequiredException,
     PyiCloudAccountLockedException,
     PyiCloudAPIResponseException,
     PyiCloudConnectionException,
@@ -50,6 +51,14 @@ from pyicloud.services.notes.models import (
     NoteFolder,
     NoteSummary,
 )
+from pyicloud.services.notes.models.rich import RichNoteBody
+from pyicloud.services.notes.models.write import (
+    NotePinResult,
+    NoteTable,
+    NoteTableWriteResult,
+    NoteTagResult,
+    NoteWriteResult,
+)
 from pyicloud.services.notes.service import NoteLockedError, NoteNotFound
 from pyicloud.services.photos import (
     PhotoSyncOptions,
@@ -66,6 +75,7 @@ from pyicloud.services.reminders.models import (
     ListRemindersResult,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -73,6 +83,7 @@ from pyicloud.services.reminders.models import (
     RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
+    VehicleTrigger,
 )
 
 account_index_module = importlib.import_module("pyicloud.cli.account_index")
@@ -797,7 +808,7 @@ class FakeReminders:
                 trigger_id="Trigger/A",
             )
         }
-        self.trigger_rows = {
+        self.trigger_rows: dict[str, LocationTrigger | VehicleTrigger] = {
             "Trigger/A": LocationTrigger(
                 id="Trigger/A",
                 alarm_id="Alarm/A",
@@ -834,6 +845,11 @@ class FakeReminders:
                 interval=1,
                 occurrence_count=0,
                 first_day_of_week=1,
+                days_of_the_week=[
+                    RecurrenceDayOfWeek(day_of_the_week=2),
+                    RecurrenceDayOfWeek(day_of_the_week=3),
+                ],
+                days_of_the_month=[1, 15],
             )
         }
         self.snapshot_requests: list[dict[str, Any]] = []
@@ -871,11 +887,13 @@ class FakeReminders:
 
     def list_reminders(
         self,
-        list_id: str,
+        list_id: str | RemindersList,
         include_completed: bool = False,
         results_limit: int = 200,
     ) -> ListRemindersResult:
         """Return a snapshot of reminders for the given list."""
+        if isinstance(list_id, RemindersList):
+            list_id = list_id.id
         normalized = list_id if list_id.startswith("List/") else f"List/{list_id}"
         self.snapshot_requests.append({
             "list_id": normalized,
@@ -1072,6 +1090,12 @@ class FakeReminders:
         interval: int = 1,
         occurrence_count: int = 0,
         first_day_of_week: int = 0,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> RecurrenceRule:
         """Create and attach a recurrence rule, returning it."""
         rule = RecurrenceRule(
@@ -1081,6 +1105,12 @@ class FakeReminders:
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week or [],
+            days_of_the_month=days_of_the_month or [],
+            months_of_the_year=months_of_the_year or [],
+            weeks_of_the_year=weeks_of_the_year or [],
+            days_of_the_year=days_of_the_year or [],
+            set_positions=set_positions or [],
         )
         self.recurrence_rows[rule.id] = rule
         reminder.recurrence_rule_ids.append(rule.id)
@@ -1094,6 +1124,12 @@ class FakeReminders:
         interval: int | None = None,
         occurrence_count: int | None = None,
         first_day_of_week: int | None = None,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> None:
         """Update the recurrence rule's fields if provided."""
         if frequency is not None:
@@ -1104,6 +1140,18 @@ class FakeReminders:
             recurrence_rule.occurrence_count = occurrence_count
         if first_day_of_week is not None:
             recurrence_rule.first_day_of_week = first_day_of_week
+        if days_of_the_week is not None:
+            recurrence_rule.days_of_the_week = days_of_the_week
+        if days_of_the_month is not None:
+            recurrence_rule.days_of_the_month = days_of_the_month
+        if months_of_the_year is not None:
+            recurrence_rule.months_of_the_year = months_of_the_year
+        if weeks_of_the_year is not None:
+            recurrence_rule.weeks_of_the_year = weeks_of_the_year
+        if days_of_the_year is not None:
+            recurrence_rule.days_of_the_year = days_of_the_year
+        if set_positions is not None:
+            recurrence_rule.set_positions = set_positions
 
     def delete_recurrence_rule(
         self, reminder: Reminder, recurrence_rule: RecurrenceRule
@@ -2126,6 +2174,14 @@ def test_devices_without_one_factor_uses_the_stored_session() -> None:
         ),
         (PyiCloudConnectionException("No route to host"), "Could not reach iCloud"),
         (PyiCloudFailedLoginException("Denied"), "Bad username or password"),
+        (
+            PyiCloudAPIResponseException(
+                "upstream error",
+                503,
+                MagicMock(status_code=503, text=""),
+            ),
+            "iCloud is unavailable right now",
+        ),
     ],
 )
 def test_devices_one_factor_maps_login_failures_to_aborts(
@@ -3402,6 +3458,54 @@ def test_auth_login_explicit_password_does_not_delete_stored_keyring_secret() ->
     delete_password.assert_not_called()
 
 
+def test_auth_login_server_error_does_not_delete_stored_keyring_secret() -> None:
+    """An Apple 5xx during login is an outage, not a stale stored password."""
+    error = PyiCloudAPIResponseException(
+        "upstream error", 503, MagicMock(status_code=503, text="")
+    )
+
+    with (
+        patch.object(
+            context_module, "configurable_ssl_verification", return_value=nullcontext()
+        ),
+        patch.object(
+            context_module,
+            "PyiCloudService",
+            side_effect=error,
+        ),
+        patch.object(context_module, "confirm", return_value=False),
+        patch.object(
+            context_module.utils, "password_exists_in_keyring", return_value=True
+        ),
+        patch.object(
+            context_module.utils,
+            "get_password_from_keyring",
+            return_value="stored-secret",
+        ),
+        patch.object(
+            context_module.utils, "delete_password_in_keyring"
+        ) as delete_password,
+    ):
+        result = _runner().invoke(
+            app,
+            [
+                "auth",
+                "login",
+                "--username",
+                "user@example.com",
+                "--password",
+                "secret",
+                "--non-interactive",
+                "--session-dir",
+                str(_unique_session_dir("auth-login-outage")),
+            ],
+        )
+
+    assert result.exit_code != 0
+    assert "iCloud is unavailable right now" in str(result.exception)
+    delete_password.assert_not_called()
+
+
 def test_account_lock_cli_handlers_preserve_stored_keyring_secret() -> None:
     """CLI account-lock handlers should preserve credentials and give guidance."""
     error = context_module.PyiCloudAccountLockedException("-20209", MagicMock())
@@ -3761,6 +3865,370 @@ def test_trusted_device_2fa_retries_invalid_codes_before_success() -> None:
     ]
 
 
+def test_spent_challenge_requests_replacement_code() -> None:
+    """A consumed bridge challenge triggers one replacement and a fresh code."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.return_value = True
+    fake_api.validate_2fa_code.side_effect = [
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent"),
+        True,
+    ]
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111", "222222"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code == 0
+    assert "a new code has been requested" in _unwrapped(result)
+    assert fake_api.request_2fa_code.call_count == 2  # initial + replacement
+    assert fake_api.validate_2fa_code.call_args_list == [
+        call("111111"),
+        call("222222"),
+    ]
+
+
+def test_spent_challenge_announces_replacement_delivery_route() -> None:
+    """The replacement request reports where its new code was delivered.
+
+    A replacement can fall back to SMS, so the delivery notice must be
+    re-announced instead of leaving the original trusted-device message.
+    """
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+
+    request_count = {"calls": 0}
+
+    def request_with_sms_fallback() -> bool:
+        request_count["calls"] += 1
+        if request_count["calls"] > 1:
+            fake_api.two_factor_delivery_method = "sms"
+            fake_api.two_factor_delivery_notice = (
+                "Trusted-device prompt failed; falling back to SMS."
+            )
+        return True
+
+    fake_api.request_2fa_code.side_effect = request_with_sms_fallback
+    fake_api.validate_2fa_code.side_effect = [
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent"),
+        True,
+    ]
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111", "222222"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    output = _unwrapped(result)
+    assert result.exit_code == 0
+    assert "a new code has been requested" in output
+    assert "Trusted-device prompt failed; falling back to SMS." in output
+    assert "Requested a 2FA code by SMS." in output
+    assert fake_api.request_2fa_code.call_count == 2  # initial + replacement
+
+
+def test_spent_challenge_exhausts_attempts() -> None:
+    """Repeated spent challenges stop at the existing attempt limit."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.return_value = True
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(
+        context_module.typer, "prompt", side_effect=["111111", "222222", "333333"]
+    ):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert fake_api.validate_2fa_code.call_args_list == [
+        call("111111"),
+        call("222222"),
+        call("333333"),
+    ]
+    assert fake_api.request_2fa_code.call_count == 3  # initial + 2 replacements
+
+
+def test_spent_challenge_prompt_failure_aborts() -> None:
+    """A failed replacement prompt is reported instead of issuing a traceback."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        context_module.PyiCloudTrustedDevicePromptException("no prompt"),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert "Failed to request the 2FA trusted-device prompt." in str(result.exception)
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_account_locked() -> None:
+    """An account locked exception during replacement aborts with unlock guidance."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        PyiCloudAccountLockedException("-20209", MagicMock()),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert "Unlock it before trying again." in str(result.exception)
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_connection_failure() -> None:
+    """A connection failure during replacement aborts with connection guidance."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        PyiCloudConnectionException("Connection refused"),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert (
+        "Could not reach iCloud to request a new 2FA code: Connection refused. "
+        "Check your connection and try again." in str(result.exception)
+    )
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_session_expired() -> None:
+    """An expired 2FA session during replacement aborts with re-login guidance."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        PyiCloud2FARequiredException("Session expired", MagicMock()),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert "Two-factor authentication session expired:" in str(result.exception)
+    assert "Run `icloud auth login` again." in str(result.exception)
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_api_response_failure() -> None:
+    """An API response failure during replacement aborts with a descriptive message."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        PyiCloudAPIResponseException("Bad gateway", code=502),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert str(result.exception) == "Failed to request a replacement 2FA code (502)."
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_error_hides_response_body() -> None:
+    """A replacement API error must not echo an auth response body."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        PyiCloudAPIResponseException(
+            "Bad gateway", 502, MagicMock(text="secret-auth-marker")
+        ),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert str(result.exception) == "Failed to request a replacement 2FA code (502)."
+    assert "secret-auth-marker" not in _unwrapped(result)
+
+
+def test_spent_challenge_replacement_os_error() -> None:
+    """An OSError during replacement reports session directory permission guidance."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [
+        True,
+        OSError("Permission denied"),
+    ]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert (
+        "Failed to access the session directory (Permission denied). "
+        "Check permissions and try again." in str(result.exception)
+    )
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_no_code_available() -> None:
+    """When replacement request returns False, abort with clear message."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.side_effect = [True, False]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert "Failed to request a replacement 2FA code; no code is available." in str(
+        result.exception
+    )
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+    assert fake_api.request_2fa_code.call_count == 2
+
+
+def test_spent_challenge_replacement_requires_security_key() -> None:
+    """A replacement that selects a security key must not ask for a code."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "security_key"
+    fake_api.request_2fa_code.side_effect = [True, False]
+    fake_api.validate_2fa_code.side_effect = (
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent")
+    )
+
+    with patch.object(context_module.typer, "prompt", side_effect=["111111"]):
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert "This 2FA challenge requires a security key. Connect one and retry." in str(
+        result.exception
+    )
+    assert fake_api.validate_2fa_code.call_args_list == [call("111111")]
+
+
+def test_spent_challenge_prompts_new_code() -> None:
+    """After a spent challenge and replacement, prompt asks for a new 2FA code."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.return_value = True
+    fake_api.validate_2fa_code.side_effect = [
+        context_module.PyiCloudTrustedDeviceChallengeRequiredException("spent"),
+        True,
+    ]
+
+    with patch.object(
+        context_module.typer, "prompt", side_effect=["111111", "222222"]
+    ) as mock_prompt:
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code == 0
+    assert mock_prompt.call_args_list == [
+        call("Enter 2FA code"),
+        call("Enter new 2FA code"),
+    ]
+    assert fake_api.validate_2fa_code.call_args_list == [
+        call("111111"),
+        call("222222"),
+    ]
+
+
+def test_validate_2fa_connection_failure_aborts() -> None:
+    """An outage must not replay a code against an already-cleared challenge."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.return_value = True
+    fake_api.validate_2fa_code.side_effect = PyiCloudConnectionException(
+        "Network timeout"
+    )
+
+    with patch.object(
+        context_module.typer, "prompt", side_effect=["111111"]
+    ) as mock_prompt:
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code != 0
+    assert (
+        "Could not reach iCloud to verify the 2FA code: Network timeout. "
+        "Check your connection and try again." in str(result.exception)
+    )
+    assert mock_prompt.call_args_list == [call("Enter 2FA code")]
+    fake_api.validate_2fa_code.assert_called_once_with("111111")
+
+
+def test_legacy_w_rejected_code_prompts_reenter() -> None:
+    """A rejected code on the legacy route prompts the user to re-enter 2FA code."""
+    fake_api = FakeAPI()
+    fake_api.requires_2fa = True
+    fake_api.two_factor_delivery_method = "trusted_device"
+    fake_api.request_2fa_code.return_value = True
+    fake_api.validate_2fa_code.side_effect = [False, True]
+
+    with patch.object(
+        context_module.typer, "prompt", side_effect=["111111", "222222"]
+    ) as mock_prompt:
+        result = _invoke(fake_api, "auth", "login", interactive=True)
+
+    assert result.exit_code == 0
+    assert "Invalid 2FA code. 2 attempt(s) remaining." in result.stdout
+    assert mock_prompt.call_args_list == [
+        call("Enter 2FA code"),
+        call("Re-enter 2FA code"),
+    ]
+    assert fake_api.validate_2fa_code.call_args_list == [
+        call("111111"),
+        call("222222"),
+    ]
+
+
 def test_sms_2fa_aborts_after_three_invalid_codes() -> None:
     """Auth login should stop after three invalid 2FA attempts."""
 
@@ -4053,6 +4521,641 @@ def test_notes_search_uses_recents_first_and_fallback() -> None:
     assert [row["id"] for row in payload] == ["Note/MEETING", "Note/FOLLOWUP"]
     assert fake_api.notes.recent_requests[-1] == 500
     assert fake_api.notes.iter_all_requests == [None]
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+def test_notes_create(output_format: str) -> None:
+    """Read the body from a file and show only the write acknowledgment."""
+    fake_api = FakeAPI()
+    body_path = _unique_session_dir("note-body") / "body.txt"
+    body_path.write_bytes(b"First line\r\nSecond line\r\n")
+    with patch.object(
+        fake_api.notes,
+        "create_note",
+        create=True,
+        return_value=NoteWriteResult(id="synthetic-id", record_change_tag="tag"),
+    ) as create_note:
+        result = _invoke(
+            fake_api,
+            "notes",
+            "create",
+            "--title",
+            "Example",
+            "--folder-id",
+            "Folder/synthetic",
+            "--body-file",
+            str(body_path),
+            output_format=output_format,
+        )
+    assert result.exit_code == 0, result.output
+    create_note.assert_called_once_with(
+        "Example", "First line\nSecond line\n", folder_id="Folder/synthetic"
+    )
+    assert "First line" not in result.output
+    if output_format == "json":
+        assert json.loads(result.stdout) == {
+            "id": "synthetic-id",
+            "record_change_tag": "tag",
+        }
+    else:
+        assert "Created note: synthetic-id" in result.stdout
+
+
+@pytest.mark.parametrize("data", [None, b"\xff", b"a" * (64 * 1024 + 1)])
+def test_notes_create_rejects_unreadable_body(data: bytes | None) -> None:
+    """Reject missing, invalid UTF-8, and oversize files before a mutation."""
+    fake_api = FakeAPI()
+    body_path = _unique_session_dir("invalid-note-body") / "body.txt"
+    if data is not None:
+        body_path.write_bytes(data)
+    with patch.object(fake_api.notes, "create_note", create=True) as create_note:
+        result = _invoke(
+            fake_api,
+            "notes",
+            "create",
+            "--title",
+            "Example",
+            "--folder-id",
+            "Folder/synthetic",
+            "--body-file",
+            str(body_path),
+        )
+    assert result.exit_code != 0
+    assert "note body file" in str(result.exception)
+    create_note.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["create", "update"])
+def test_notes_rich_body_file(command: str) -> None:
+    """Pass validated structured rich text to the service, not raw JSON."""
+    api = FakeAPI()
+    path = _unique_session_dir("rich-note") / "body.json"
+    payload = {
+        "paragraphs": [
+            {"style": "heading", "runs": [{"text": "Heading", "bold": True}]}
+        ]
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    args = ["--title", "Title", "--rich-body-file", str(path)]
+    if command == "create":
+        args += ["--folder-id", "Folder/synthetic"]
+    else:
+        args = ["synthetic-id", "--if-match", "old-tag", *args]
+    with patch.object(
+        api.notes,
+        f"{command}_note",
+        create=True,
+        return_value=NoteWriteResult(id="synthetic-id", record_change_tag="new-tag"),
+    ) as write:
+        result = _invoke(api, "notes", command, *args, output_format="json")
+        body = RichNoteBody.model_validate(payload)
+        if command == "create":
+            write.assert_called_once_with("Title", body, folder_id="Folder/synthetic")
+        else:
+            write.assert_called_once_with(
+                "synthetic-id", title="Title", text=body, expected_change_tag="old-tag"
+            )
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("case", ["conflict", "invalid-json", "missing"])
+def test_notes_rejects_invalid_rich_body_options(case: str) -> None:
+    """Invalid body selection or formatting never reaches a write method."""
+    api = FakeAPI()
+    path = _unique_session_dir("invalid-rich-note") / "body.json"
+    path.write_text('{"private-sample": true}', encoding="utf-8")
+    args = ["synthetic-id", "--title", "Title", "--if-match", "old-tag"]
+    if case != "missing":
+        args += ["--rich-body-file", str(path)]
+    if case == "conflict":
+        args += ["--body-file", str(path)]
+    with patch.object(api.notes, "update_note", create=True) as write:
+        result = _invoke(api, "notes", "update", *args)
+        write.assert_not_called()
+    assert result.exit_code != 0
+    assert "private-sample" not in str(result.exception)
+    assert "rich" in str(result.exception)
+
+
+@pytest.mark.parametrize("command", ["update", "trash", "restore", "move"])
+def test_notes_mutation_cli_requires_revision(command: str) -> None:
+    """Pass the caller's current revision and explicit destination through unchanged."""
+    fake_api = FakeAPI()
+    command_args: list[str] = []
+    expected: dict[str, str] = {}
+    if command == "update":
+        body = _unique_session_dir("update-note-body") / "body.txt"
+        body.write_text("Updated body", encoding="utf-8")
+        command_args = ["--title", "Updated title", "--body-file", str(body)]
+        expected = {"title": "Updated title", "text": "Updated body"}
+    elif command in {"restore", "move"}:
+        command_args = ["--folder-id", "Folder/synthetic"]
+        expected = {"folder_id": "Folder/synthetic"}
+    with patch.object(
+        fake_api.notes,
+        f"{command}_note",
+        create=True,
+        return_value=NoteWriteResult(id="synthetic-id", record_change_tag="new-tag"),
+    ) as mutate:
+        missing = _invoke(fake_api, "notes", command, "synthetic-id", *command_args)
+        assert missing.exit_code != 0
+        mutate.assert_not_called()
+        result = _invoke(
+            fake_api,
+            "notes",
+            command,
+            "synthetic-id",
+            *command_args,
+            "--if-match",
+            "old-tag",
+            output_format="json",
+        )
+        mutate.assert_called_once_with(
+            "synthetic-id", expected_change_tag="old-tag", **expected
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["record_change_tag"] == "new-tag"
+
+
+@pytest.mark.parametrize("checked", [True, False, None])
+def test_notes_set_checklist_item_cli(checked: bool | None) -> None:
+    """Require an explicit choice of checked state and the note revision."""
+    api = FakeAPI()
+    args = ["synthetic-id", "--item", "2", "--if-match", "old-tag"]
+    if checked is not None:
+        args.append("--checked" if checked else "--unchecked")
+    with patch.object(
+        api.notes,
+        "set_checklist_item",
+        create=True,
+        return_value=NoteWriteResult(id="synthetic-id", record_change_tag="new-tag"),
+    ) as method:
+        result = _invoke(
+            api, "notes", "set-checklist-item", *args, output_format="json"
+        )
+        if checked is None:
+            method.assert_not_called()
+            assert result.exit_code != 0
+            assert "Choose --checked or --unchecked" in str(result.exception)
+        else:
+            method.assert_called_once_with(
+                "synthetic-id", item=2, checked=checked, expected_change_tag="old-tag"
+            )
+            assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_notes_pin_cli(pinned: bool) -> None:
+    """Pin and unpin pass the same private note and revision to the service."""
+    api = FakeAPI()
+    args = ["synthetic-id", "--if-match", "old-tag"]
+    if not pinned:
+        args.append("--unpin")
+    with patch.object(
+        api.notes,
+        "set_note_pinned",
+        create=True,
+        return_value=NotePinResult(id="synthetic-id", pinned=pinned, changed=True),
+    ) as method:
+        result = _invoke(api, "notes", "pin", *args, output_format="json")
+        method.assert_called_once_with(
+            "synthetic-id", pinned=pinned, expected_change_tag="old-tag"
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["pinned"] is pinned
+
+
+@pytest.mark.parametrize("mode", ["json", "text"])
+def test_notes_get_table_cli(mode: str) -> None:
+    """Show rows and expose both revisions in JSON."""
+    api = FakeAPI()
+    with patch.object(
+        api.notes,
+        "get_note_table",
+        create=True,
+        return_value=NoteTable(
+            id="note-id",
+            record_change_tag="note-tag",
+            table_id="table-id",
+            table_change_tag="table-tag",
+            rows=(("Cell A", "Cell B"),),
+        ),
+    ) as read:
+        result = _invoke(
+            api, "notes", "get-table", "note-id", "--table", "2", output_format=mode
+        )
+    read.assert_called_once_with("note-id", table=2)
+    assert result.exit_code == 0, result.output
+    if mode == "json":
+        payload = json.loads(result.stdout)
+        assert payload["rows"] == [["Cell A", "Cell B"]]
+        assert (payload["record_change_tag"], payload["table_change_tag"]) == (
+            "note-tag",
+            "table-tag",
+        )
+    else:
+        assert "Cell A" in result.stdout
+
+
+@pytest.mark.parametrize("operation", ["add-table", "set-table-cell", "invalid"])
+def test_notes_table_write_cli(operation: str) -> None:
+    """Forward table inputs, reject non-string JSON cells, and retain edit guards."""
+    api = FakeAPI()
+    path = _unique_session_dir("table-input") / "input.txt"
+    if operation == "set-table-cell":
+        path.write_text("", encoding="utf-8")
+        method = "update_note_table_cell"
+        args = [
+            operation,
+            "note-id",
+            "--table-id",
+            "table-id",
+            "--row",
+            "2",
+            "--column",
+            "3",
+            "--body-file",
+            str(path),
+            "--table-if-match",
+            "table-old",
+        ]
+        kwargs = {
+            "table_id": "table-id",
+            "row": 2,
+            "column": 3,
+            "text": "",
+            "expected_table_change_tag": "table-old",
+        }
+    else:
+        path.write_text(
+            "[[1]]" if operation == "invalid" else '[["cell"]]', encoding="utf-8"
+        )
+        method = "add_note_table"
+        args = ["add-table", "note-id", "--rows-file", str(path)]
+        kwargs = {"rows": [["cell"]]}
+    with patch.object(
+        api.notes,
+        method,
+        create=True,
+        return_value=NoteTableWriteResult(
+            id="note-id",
+            record_change_tag="note-tag",
+            table_id="table-id",
+            table_change_tag="table-tag",
+            changed=True,
+        ),
+    ) as write:
+        result = _invoke(
+            api, "notes", *args, "--if-match", "note-old", output_format="json"
+        )
+    if operation == "invalid":
+        assert result.exit_code != 0
+        assert "only strings" in str(result.exception)
+        write.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.output
+        write.assert_called_once_with(
+            "note-id", expected_change_tag="note-old", **kwargs
+        )
+        assert json.loads(result.stdout)["table_id"] == "table-id"
+
+
+def test_notes_resize_table_cli() -> None:
+    """Pass the selected axis and both revision guards to the service."""
+    api = FakeAPI()
+    with patch.object(
+        api.notes,
+        "resize_note_table",
+        create=True,
+        return_value=NoteTableWriteResult(
+            id="note-id",
+            record_change_tag="note-new",
+            table_id="table-id",
+            table_change_tag="table-new",
+            changed=True,
+        ),
+    ) as resize:
+        result = _invoke(
+            api,
+            "notes",
+            "resize-table",
+            "note-id",
+            "--table-id",
+            "table-id",
+            "--axis",
+            "column",
+            "--action",
+            "delete",
+            "--index",
+            "2",
+            "--if-match",
+            "note-old",
+            "--table-if-match",
+            "table-old",
+            "--confirm-nonempty",
+            output_format="json",
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["table_change_tag"] == "table-new"
+    resize.assert_called_once_with(
+        "note-id",
+        table_id="table-id",
+        axis="column",
+        action="delete",
+        index=2,
+        expected_change_tag="note-old",
+        expected_table_change_tag="table-old",
+        confirm_nonempty=True,
+    )
+
+
+@pytest.mark.parametrize("action", ["add", "remove"])
+def test_notes_tag_cli(action: str) -> None:
+    """Change a tag using the exact note revision and return its linked ID."""
+    api = FakeAPI()
+    with patch.object(
+        api.notes,
+        f"{action}_note_tag",
+        create=True,
+        return_value=NoteTagResult(
+            id="synthetic-id",
+            record_change_tag="new-tag",
+            tag_id="tag-id",
+            changed=True,
+        ),
+    ) as method:
+        result = _invoke(
+            api,
+            "notes",
+            f"{action}-tag",
+            "synthetic-id",
+            "--if-match",
+            "old-tag",
+            "--tag",
+            "#Test",
+            output_format="json",
+        )
+        method.assert_called_once_with(
+            "synthetic-id", tag="#Test", expected_change_tag="old-tag"
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["tag_id"] == "tag-id"
+
+
+@pytest.mark.parametrize("command", ["delete-forever", "remove-table"])
+@pytest.mark.parametrize("confirm", [False, True])
+def test_notes_destructive_commands_require_confirmation(
+    command: str, confirm: bool
+) -> None:
+    """Require opt-in before handing an irreversible action to the service."""
+    api = FakeAPI()
+    args = [command, "note-id", "--if-match", "note-old"]
+    kwargs: dict[str, Any] = {}
+    method = "delete_note_forever"
+    if command == "remove-table":
+        method = "remove_note_table"
+        args.extend(["--table-id", "table-id", "--table-if-match", "table-old"])
+        kwargs.update(table_id="table-id", expected_table_change_tag="table-old")
+    if confirm:
+        args.append("--confirm")
+    with patch.object(
+        api.notes,
+        method,
+        create=True,
+        return_value=NoteWriteResult(id="note-id", record_change_tag="note-new"),
+    ) as write:
+        result = _invoke(api, "notes", *args, output_format="json")
+    if confirm:
+        assert result.exit_code == 0, result.output
+        write.assert_called_once_with(
+            "note-id", expected_change_tag="note-old", confirm=True, **kwargs
+        )
+    else:
+        assert result.exit_code != 0
+        assert "--confirm" in str(result.exception)
+        write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["create-folder", "rename-folder", "move-folder", "delete-folder", "replace-text"],
+)
+def test_notes_new_write_commands(command: str) -> None:
+    """CLI passes exact IDs, guards, and selected content to the Notes service."""
+    api = FakeAPI()
+    identity, revision = "synthetic-id", "old-tag"
+    args = [identity, "--if-match", revision]
+    expected_args: tuple[str, ...] = (identity,)
+    kwargs: dict[str, Any] = {"expected_change_tag": revision}
+    payload: Any = NoteWriteResult(id=identity, record_change_tag="new-tag")
+    if command == "create-folder":
+        args = ["--name", "Example", "--parent-id", "parent-id"]
+        expected_args, kwargs = ("Example",), {"parent_id": "parent-id"}
+    elif command == "rename-folder":
+        args += ["--name", "New name"]
+        expected_args += ("New name",)
+    elif command == "move-folder":
+        args += ["--to-root"]
+        kwargs["parent_id"] = None
+    elif command == "delete-folder":
+        args += ["--confirm-empty"]
+        kwargs["confirm_empty"] = True
+        payload = True
+    else:
+        folder = _unique_session_dir("notes-replace")
+        old, new = folder / "old.txt", folder / "new.txt"
+        old.write_text("old text\nsecond line\n", encoding="utf-8")
+        new.write_text("new text\nupdated line\n", encoding="utf-8")
+        args += ["--find-file", str(old), "--replacement-file", str(new)]
+        kwargs.update(old="old text\nsecond line", new="new text\nupdated line")
+    method = (
+        "replace_note_text" if command == "replace-text" else command.replace("-", "_")
+    )
+    with patch.object(api.notes, method, create=True, return_value=payload) as fn:
+        result = _invoke(api, "notes", command, *args, output_format="json")
+        fn.assert_called_once_with(*expected_args, **kwargs)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == (
+        {"id": identity, "deleted": True}
+        if command == "delete-folder"
+        else {"id": identity, "record_change_tag": "new-tag"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "message"),
+    [
+        ("move-folder", [], "Choose exactly one"),
+        (
+            "move-folder",
+            ["--to-root", "--parent-id", "parent-id"],
+            "Choose exactly one",
+        ),
+        ("delete-folder", [], "Pass --confirm-empty"),
+    ],
+)
+def test_notes_folder_cli_rejects_ambiguous_or_unconfirmed_writes(
+    command: str, args: list[str], message: str
+) -> None:
+    """Unsafe folder commands fail without invoking a mutation."""
+    api = FakeAPI()
+    with patch.object(api.notes, command.replace("-", "_"), create=True) as fn:
+        result = _invoke(
+            api, "notes", command, "synthetic-id", "--if-match", "tag", *args
+        )
+        fn.assert_not_called()
+    assert result.exit_code != 0
+    assert message in str(result.exception)
+
+
+@pytest.mark.parametrize("case", ["interactive", "no-terminal", "attachments"])
+def test_notes_unlock_prompt(case: str) -> None:
+    """Prompt only on a terminal and keep the prompt out of JSON output."""
+    api = FakeAPI()
+    note = api.notes.notes["Note/DAILY"].model_copy(update={"is_locked": True})
+    args = ["notes", "get", note.id, "--unlock"]
+    if case == "attachments":
+        args.append("--with-attachments")
+    module = "pyicloud.cli.commands.notes"
+    with (
+        patch(
+            f"{module}.sys",
+            SimpleNamespace(
+                stdin=SimpleNamespace(isatty=lambda: case != "no-terminal")
+            ),
+        ),
+        patch(f"{module}.typer.prompt", return_value="synthetic password") as prompt,
+        patch.object(api.notes, "get", return_value=note) as get,
+    ):
+        result = _invoke(api, *args, output_format="json")
+    if case == "interactive":
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["is_locked"] is True
+        assert "synthetic password" not in result.output
+        prompt.assert_called_once_with("Notes password", hide_input=True, err=True)
+        get.assert_called_once_with(note.id, password="synthetic password")
+    else:
+        assert result.exit_code != 0
+        assert "--unlock" in str(result.exception)
+        prompt.assert_not_called()
+        get.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["json", "text", "no-terminal"])
+def test_notes_render_unlock(case: str) -> None:
+    """Use the hidden prompt and return HTML without interpreting its markup."""
+    api = FakeAPI()
+    module = "pyicloud.cli.commands.notes"
+    html = "<p>[bold]Synthetic[/bold]</p>"
+    with (
+        patch(
+            f"{module}.sys",
+            SimpleNamespace(
+                stdin=SimpleNamespace(isatty=lambda: case != "no-terminal")
+            ),
+        ),
+        patch(f"{module}.typer.prompt", return_value="synthetic password") as prompt,
+        patch.object(api.notes, "render_note", return_value=html) as render,
+    ):
+        result = _invoke(
+            api,
+            "notes",
+            "render",
+            "Note/LOCKED",
+            "--unlock",
+            output_format="json" if case == "json" else "text",
+        )
+    if case == "no-terminal":
+        assert result.exit_code != 0
+        assert "--unlock requires an interactive terminal" in str(result.exception)
+        prompt.assert_not_called()
+        render.assert_not_called()
+        return
+    assert result.exit_code == 0, result.output
+    assert "synthetic password" not in result.output
+    if case == "json":
+        assert json.loads(result.stdout) == {"note_id": "Note/LOCKED", "html": html}
+    else:
+        assert result.stdout == html + "\n"
+    prompt.assert_called_once_with("Notes password", hide_input=True, err=True)
+    render.assert_called_once_with(
+        "Note/LOCKED",
+        preview_appearance="light",
+        pdf_object_height=600,
+        password="synthetic password",
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["saved", "no-terminal", "multiline", "empty", "missing-revision"]
+)
+def test_notes_replace_locked_text(case: str) -> None:
+    """Require an interactive prompt, valid input, and an explicit revision."""
+    api = FakeAPI()
+    folder = _unique_session_dir("notes-locked-replace")
+    old, new = folder / "old.txt", folder / "new.txt"
+    old.write_text("old text\n", encoding="utf-8")
+    new.write_text(
+        {"multiline": "new\ntext\n", "empty": "\n"}.get(case, "new text\n"),
+        encoding="utf-8",
+    )
+    args = [
+        "notes",
+        "replace-text",
+        "Note/LOCKED",
+        "--unlock",
+        "--find-file",
+        str(old),
+        "--replacement-file",
+        str(new),
+    ]
+    if case != "missing-revision":
+        args.extend(["--if-match", "old-tag"])
+    module = "pyicloud.cli.commands.notes"
+    with (
+        patch(
+            f"{module}.sys",
+            SimpleNamespace(
+                stdin=SimpleNamespace(isatty=lambda: case != "no-terminal")
+            ),
+        ),
+        patch(f"{module}.typer.prompt", return_value="synthetic password") as prompt,
+        patch.object(
+            api.notes,
+            "replace_locked_note_text",
+            create=True,
+            return_value=NoteWriteResult(id="Note/LOCKED", record_change_tag="new-tag"),
+        ) as write,
+        patch.object(api.notes, "replace_note_text", create=True) as plain_write,
+    ):
+        result = _invoke(api, *args, output_format="json")
+    plain_write.assert_not_called()
+    assert "synthetic password" not in result.output
+    if case == "saved":
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "id": "Note/LOCKED",
+            "record_change_tag": "new-tag",
+        }
+        prompt.assert_called_once_with("Notes password", hide_input=True, err=True)
+        write.assert_called_once_with(
+            "Note/LOCKED",
+            old="old text",
+            new="new text",
+            expected_change_tag="old-tag",
+            password="synthetic password",
+        )
+    else:
+        assert result.exit_code != 0
+        message = {
+            "no-terminal": "requires an interactive terminal",
+            "multiline": "requires non-empty single-line text",
+            "empty": "requires non-empty single-line text",
+            "missing-revision": "--if-match",
+        }[case]
+        assert message in _plain_output(result) or message in str(result.exception)
+        prompt.assert_not_called()
+        write.assert_not_called()
 
 
 def test_notes_commands_report_errors() -> None:
@@ -5005,6 +6108,14 @@ def test_reminders_subgroup_commands() -> None:
 
     fake_api = FakeAPI()
 
+    alarm = fake_api.reminders.alarm_rows["Alarm/A"]
+    fake_api.reminders.trigger_rows[alarm.trigger_id] = VehicleTrigger(
+        id=alarm.trigger_id, alarm_id=alarm.id, event=1
+    )
+    alarm_table = _invoke(fake_api, "reminders", "alarm", "list", "Reminder/A")
+    assert alarm_table.exit_code == 0
+    assert "Vehicle" in alarm_table.stdout
+
     alarm_list_result = _invoke(
         fake_api,
         "reminders",
@@ -5016,6 +6127,7 @@ def test_reminders_subgroup_commands() -> None:
     alarm_list_payload = json.loads(alarm_list_result.stdout)
     assert alarm_list_result.exit_code == 0
     assert alarm_list_payload[0]["alarm"]["id"] == "Alarm/A"
+    assert alarm_list_payload[0]["trigger"]["event"] == 1
 
     alarm_create_result = _invoke(
         fake_api,
@@ -5040,10 +6152,11 @@ def test_reminders_subgroup_commands() -> None:
     alarm_create_payload = json.loads(alarm_create_result.stdout)
     assert alarm_create_result.exit_code == 0
     assert alarm_create_payload["trigger"]["title"] == "Home"
-    assert (
-        fake_api.reminders.trigger_rows[alarm_create_payload["trigger"]["id"]].proximity
-        == Proximity.LEAVING
-    )
+    created_trigger = fake_api.reminders.trigger_rows[
+        alarm_create_payload["trigger"]["id"]
+    ]
+    assert isinstance(created_trigger, LocationTrigger)
+    assert created_trigger.proximity == Proximity.LEAVING
 
     hashtag_list_result = _invoke(
         fake_api,
@@ -5165,6 +6278,18 @@ def test_reminders_subgroup_commands() -> None:
     recurrence_list_payload = json.loads(recurrence_list_result.stdout)
     assert recurrence_list_result.exit_code == 0
     assert recurrence_list_payload[0]["id"] == "Recurrence/WEEKLY"
+    assert recurrence_list_payload[0]["days_of_the_month"] == [1, 15]
+
+    recurrence_table_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "list",
+        "Reminder/A",
+    )
+    assert recurrence_table_result.exit_code == 0
+    assert "Selectors" in recurrence_table_result.stdout
+    assert "Mon,Tue" in recurrence_table_result.stdout
 
     recurrence_create_result = _invoke(
         fake_api,
@@ -5176,11 +6301,22 @@ def test_reminders_subgroup_commands() -> None:
         "monthly",
         "--interval",
         "2",
+        "--days-of-week",
+        "2:1,4",
+        "--days-of-month",
+        "1,15",
+        "--set-positions=-1",
         output_format="json",
     )
     recurrence_create_payload = json.loads(recurrence_create_result.stdout)
     recurrence_suffix = recurrence_create_payload["id"].split("/", 1)[1]
     assert recurrence_create_result.exit_code == 0
+    assert recurrence_create_payload["days_of_the_week"] == [
+        {"day_of_the_week": 2, "week_number": 1},
+        {"day_of_the_week": 4, "week_number": 0},
+    ]
+    assert recurrence_create_payload["days_of_the_month"] == [1, 15]
+    assert recurrence_create_payload["set_positions"] == [-1]
 
     recurrence_update_result = _invoke(
         fake_api,
@@ -5195,12 +6331,18 @@ def test_reminders_subgroup_commands() -> None:
         "3",
         "--occurrence-count",
         "4",
+        "--days-of-month",
+        "",
+        "--months-of-year",
+        "3",
         output_format="json",
     )
     recurrence_update_payload = json.loads(recurrence_update_result.stdout)
     assert recurrence_update_result.exit_code == 0
     assert recurrence_update_payload["interval"] == 3
     assert recurrence_update_payload["occurrence_count"] == 4
+    assert recurrence_update_payload["days_of_the_month"] == []
+    assert recurrence_update_payload["months_of_the_year"] == [3]
 
     recurrence_delete_result = _invoke(
         fake_api,
@@ -5264,6 +6406,34 @@ def test_reminders_commands_report_errors() -> None:
     )
     assert zero_alert_result.exit_code != 0
     assert "must be positive" in zero_alert_result.stderr
+
+    bad_day_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "update",
+        "Reminder/A",
+        "WEEKLY",
+        "--days-of-week",
+        "nope",
+    )
+    assert bad_day_result.exit_code != 0
+    assert bad_day_result.exception is not None
+    assert "Invalid day-of-week entry" in bad_day_result.exception.args[0]
+
+    bad_selector_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "update",
+        "Reminder/A",
+        "WEEKLY",
+        "--days-of-month",
+        "nope",
+    )
+    assert bad_selector_result.exit_code != 0
+    assert bad_selector_result.exception is not None
+    assert "Invalid integer list" in bad_selector_result.exception.args[0]
 
     hashtag_result = _invoke(
         fake_api,
@@ -5408,6 +6578,31 @@ def test_main_returns_clean_error_for_expected_cli_error(
     assert code == 1
     assert captured.out == ""
     assert captured.err == f"{message}\n"
+
+
+def test_main_reports_server_error_without_traceback(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A classified Apple 5xx at the top level gets a retry hint."""
+    error = PyiCloudAPIResponseException(
+        "upstream error", 503, MagicMock(status_code=503, text="")
+    )
+
+    with patch.object(cli_module, "app", side_effect=error):
+        code = cli_module.main()
+    assert code == 1
+    assert "iCloud is unavailable right now" in capsys.readouterr().err
+
+
+def test_main_reraises_non_server_api_error() -> None:
+    """Only classified 5xx errors are swallowed at the top level."""
+    error = PyiCloudAPIResponseException("bad request", 400)
+
+    with (
+        patch.object(cli_module, "app", side_effect=error),
+        pytest.raises(PyiCloudAPIResponseException),
+    ):
+        cli_module.main()
 
 
 def _advertised_webservices() -> dict[str, Any]:

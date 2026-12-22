@@ -2,6 +2,22 @@
 
 [← Back to the documentation index](../index.md)
 
+Session and cookie writes use separate temporary files in the same directory,
+closed before atomic replacement. On POSIX, replacements are owner-readable and
+owner-writable only. This protects the previous file from failed writes, but it
+is not a transaction across both files and does not call `fsync`: power-loss
+durability is not guaranteed. Use one owning process per cookie directory;
+atomic replacement does not prevent stale writers or make shared sessions
+thread-safe. Store the directory in a private location you control.
+
+Atomic saving requires write permission on the destination directory, not only on
+the file itself. For a session or cookie file that is a symlink, staging and
+replacement use the resolved target's directory, which must be writable by the
+process. Cyclic symlinks are rejected without staging or changing the destination.
+
+See [Compatibility and operational guarantees](compatibility.md) for offline
+construction, saved-state ownership, permissions, recovery and atomicity limits.
+
 Authentication without using a saved password is as simple as passing your username and password to the `PyiCloudService` class:
 
 ```python
@@ -12,6 +28,15 @@ api = PyiCloudService("jappleseed@apple.com", "password")
 
 In the event that the username/password combination is invalid, a
 `PyiCloudFailedLoginException` exception is thrown.
+
+The Apple Account identifier is trimmed and lower-cased before use. If your
+account uses an iCloud+ custom-domain Mail address, sign in with the account's
+primary `@me.com` or `@icloud.com` address: Apple may reject the custom-domain
+address at `signin/complete`. When that call fails,
+`PyiCloudFailedLoginException` keeps the HTTP status or Apple error code in its
+`code` attribute and the response (when available) in `response`, so callers can
+distinguish a rejected alias from a wrong password, a locked account or a rate
+limit.
 
 If the country/region setting of your Apple ID is China mainland, you
 should pass `china_mainland=True` to the `PyiCloudService` class:
@@ -55,6 +80,23 @@ api = PyiCloudService(
 ```
 
 Call `refresh(locate=True)` at any time to request a fix on demand.
+
+### Stopping the monitor
+
+Long-lived clients can use a positive `refresh_interval` to keep the Find My
+session alive and then stop the background monitor when the client is
+unloaded:
+
+```python
+api.stop_monitoring()
+```
+
+The monitor is stopped and joined. It never builds the Find My manager or
+makes a request, so it is safe during cleanup of a session Apple has rejected.
+It is also safe to call more than once and from a thread other than the
+monitor. The stop is preserved across later data calls and device actions:
+the monitor restarts only through an explicit start, `api.start_monitoring()`
+(or `api.devices.monitor.start()` if you already hold the manager).
 
 When run through the `icloud` CLI, locating refreshes are always enabled.
 Only `devices list --refresh-interval` starts the monitor, turning the

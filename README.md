@@ -42,6 +42,11 @@ Install the library and CLI with:
 $ pip install "pyicloud[cli]"
 ```
 
+For the optional local MCP extension, install `pyicloud[mcp]`; use `pyicloud[all]`
+for both CLI and MCP support (excluding development tools). The MCP foundation
+currently exposes offline local status and capabilities only. See the
+[MCP guide](https://github.com/timlaing/pyicloud/blob/main/docs/guides/mcp.md).
+
 This installs the `icloud` command line interface alongside the Python package. To install the library on its own run pip without the `cli` extra.
 
 ```console
@@ -76,6 +81,7 @@ It is also published, with a generated API reference, at
 
 ### Guides
 
+- **[Compatibility and Guarantees](https://github.com/timlaing/pyicloud/blob/main/docs/guides/compatibility.md)** — supported imports, CalVer decisions, offline setup, persistence and timeout limits
 - **[Authentication](https://github.com/timlaing/pyicloud/blob/main/docs/guides/authentication.md)** — login, `pause_2fa`, and 2SA/2FA
 - **[Command-Line Interface](https://github.com/timlaing/pyicloud/blob/main/docs/guides/cli.md)** — the `icloud` command, auth/session management, and keyring storage
 - **[Diagnostics](https://github.com/timlaing/pyicloud/blob/main/docs/guides/diagnostics.md)** — `icloud doctor` and its exit codes
@@ -91,7 +97,7 @@ It is also published, with a generated API reference, at
 - **[Hide My Email](https://github.com/timlaing/pyicloud/blob/main/docs/services/hidemyemail.md)** — generate and manage email aliases
 - **[Mail](https://github.com/timlaing/pyicloud/blob/main/docs/services/mail.md)** — experimental folder and message reads, verified sender identities, bounded single-/multi-folder searches, previews, Unread/Flagged thread filters, cursor enumeration of filtered thread identities (`icloud mail filter-threads`), private JSON and original MIME/EML export (`icloud mail export-eml`), restricted size-bounded Mail Drop downloads (`icloud mail download-maildrop`), exact message lookup (`icloud mail get` by ID or UID), opt-in mailbox/thread/flag-filter UID enumeration, folder-scoped thread expansion, bodies, attachment streams, and one-shot POSIX metadata inventory synchronization (`icloud mail sync`), also available through `icloud mail`; plus separate explicit single-message read/unread and flag/unflag writes and ordinary mailbox moves through `set_read()`, `set_flagged()`, `move()`, and `icloud mail mark` / `icloud mail move`, plus guarded draft saves/discard with recipients and ordinary attachment uploads and folder creation, renaming, and confirmed irreversible deletion through the library and CLI, plus explicit reply/forward drafts and confirmed sending and confirmed single-message permanent deletion from Trash
 - **[Reminders](https://github.com/timlaing/pyicloud/blob/main/docs/services/reminders.md)** — lists, reminders, alarms, tags, and attachments
-- **[Notes](https://github.com/timlaing/pyicloud/blob/main/docs/services/notes.md)** — folders, note rendering, and HTML export
+- **[Notes](https://github.com/timlaing/pyicloud/blob/main/docs/services/notes.md)** — private note and folder management, rendering, and HTML export
 - **[Invites](https://github.com/timlaing/pyicloud/blob/main/docs/services/invites.md)** — read events and respond to invitations
 
 ## Examples

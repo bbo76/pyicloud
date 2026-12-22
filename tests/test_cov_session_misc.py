@@ -188,6 +188,7 @@ def test_load_session_data_warns_and_clears_cookies_on_failure(
 
 
 def test_save_session_data_creates_missing_cookie_directory(
+    _mock_atomic_paths: None,
     pyicloud_service: Any,
 ) -> None:
     """_save_session_data creates the cookie directory when it is missing."""
@@ -205,6 +206,7 @@ def test_save_session_data_creates_missing_cookie_directory(
 
 
 def test_save_session_data_warns_when_cookie_save_fails(
+    _mock_atomic_paths: None,
     pyicloud_session: PyiCloudSession,
 ) -> None:
     """A failed cookie save logs a warning instead of raising."""
@@ -239,11 +241,31 @@ def test_clear_persistence_keeps_files_when_requested(
         patch("pyicloud.session.os.remove") as mock_remove,
     ):
         pyicloud_session.clear_persistence(remove_files=False)
-    mock_save.assert_called_once_with()
+    mock_save.assert_called_once_with(raise_errors=True)
     mock_remove.assert_not_called()
 
 
-def test_request_raw_success(pyicloud_service_working: Any) -> None:
+def test_clear_persistence_raises_when_resave_fails(
+    pyicloud_session: PyiCloudSession,
+) -> None:
+    """clear_persistence(remove_files=False) raises when saving fails."""
+    with (
+        patch.object(
+            pyicloud_session,
+            "_save_session_data",
+            side_effect=OSError("Disk full"),
+        ) as mock_save,
+        patch("pyicloud.session.os.remove") as mock_remove,
+        pytest.raises(OSError, match="Disk full"),
+    ):
+        pyicloud_session.clear_persistence(remove_files=False)
+    mock_save.assert_called_once_with(raise_errors=True)
+    mock_remove.assert_not_called()
+
+
+def test_request_raw_success(
+    _mock_atomic_paths: None, pyicloud_service_working: Any
+) -> None:
     """request_raw returns the response and persists session state."""
     with (
         patch("requests.Session.request") as mock_request,
@@ -260,6 +282,7 @@ def test_request_raw_success(pyicloud_service_working: Any) -> None:
 
 
 def test_request_returns_non_json_response_without_decoding(
+    _mock_atomic_paths: None,
     pyicloud_service_working: Any,
 ) -> None:
     """A successful non-JSON response is returned without JSON decoding."""
@@ -507,3 +530,76 @@ def test_ubiquity_node_defaults() -> None:
     assert node.type == "<unknown>"
     assert node.size == -1
     assert node.item_id is None
+
+
+# ---------------------------------------------------------------------------
+# pyicloud/session persistence paths
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("canonical_exists", "legacy_exists", "expected"),
+    [
+        (False, True, "TimExampleCOM"),
+        (True, True, "timexamplecom"),
+        (False, False, "timexamplecom"),
+    ],
+)
+def test_session_paths_fall_back_to_pre_normalised_name(
+    canonical_exists: bool, legacy_exists: bool, expected: str
+) -> None:
+    """Saved files under the old mixed-case name keep resolving."""
+    service = MagicMock()
+    service.account_name = "tim@example.com"
+    service._apple_id_input = "Tim@Example.COM"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+
+    def exists(value: str) -> bool:
+        stem = value.removesuffix(".session").removesuffix(".cookiejar")
+        if stem.endswith("timexamplecom"):
+            return canonical_exists
+        if stem.endswith("TimExampleCOM"):
+            return legacy_exists
+        return False
+
+    with patch("pyicloud.session.path.exists", side_effect=exists):
+        assert session.session_path == f"/cookies/{expected}.session"
+        assert session.cookiejar_path == f"/cookies/{expected}.cookiejar"
+
+
+def test_session_path_uses_canonical_name_without_an_original_identifier() -> None:
+    """A service that never kept the original identifier uses the canonical name."""
+    service = MagicMock(spec=["account_name"])
+    service.account_name = "tim@example.com"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+
+    with patch("pyicloud.session.path.exists", return_value=False):
+        assert session.session_path == "/cookies/timexamplecom.session"
+
+
+def test_clear_persistence_removes_canonical_and_legacy_files() -> None:
+    """A logout removes both the current and the pre-normalisation session files."""
+    service = MagicMock()
+    service.account_name = "tim@example.com"
+    service._apple_id_input = "Tim@Example.COM"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+    session.cookies = MagicMock()
+    session._logger = MagicMock()
+    session._data = {"session_token": "token"}
+
+    with patch("pyicloud.session.os.remove") as remove:
+        session.clear_persistence(remove_files=True)
+
+    assert {entry.args[0] for entry in remove.call_args_list} == {
+        "/cookies/timexamplecom.cookiejar",
+        "/cookies/TimExampleCOM.cookiejar",
+        "/cookies/timexamplecom.session",
+        "/cookies/TimExampleCOM.session",
+    }
+    assert session._data == {}

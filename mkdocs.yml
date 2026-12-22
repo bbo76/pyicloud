@@ -63,8 +63,10 @@ validation:
 nav:
   - Home: index.md
   - Guides:
+      - Compatibility and Guarantees: guides/compatibility.md
       - Authentication: guides/authentication.md
       - Command-Line Interface: guides/cli.md
+      - MCP Extension: guides/mcp.md
       - Diagnostics: guides/diagnostics.md
   - Services:
       - Account: services/account.md
@@ -88,7 +90,7 @@ nav:
           - Calendar: api/services/calendar.md
           - Contacts: api/services/contacts.md
           - Drive: api/services/drive.md
-          - Find My iPhone: api/services/findmyiphone.md
+          - Find My: api/services/find_my.md
           - Hide My Email: api/services/hidemyemail.md
           - Mail: api/services/mail.md
           - Photos: api/services/photos.md

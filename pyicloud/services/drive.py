@@ -1,5 +1,6 @@
 """Drive service."""
 
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 import io
 import logging
@@ -43,6 +44,11 @@ class DriveService(BaseService):
         self._root: DriveNode | None = None
         self._trash: DriveNode | None = None
 
+    @property
+    def document_root(self) -> str:
+        """Observed document-service route, not a caller-selected upload endpoint."""
+        return self._document_root
+
     def _get_token_from_cookie(self) -> dict[str, Any]:
         # Copy cookies to avoid "dictionary changed size during iteration"
         # when concurrent HTTP responses modify the cookie jar
@@ -70,6 +76,7 @@ class DriveService(BaseService):
             self.service_root + "/retrieveItemDetailsInFolders",
             params=self.params,
             json=payload,
+            allow_redirects=False,
         )
         self._raise_if_error(request)
         return cast(dict[str, Any], request.json()[0])
@@ -93,15 +100,23 @@ class DriveService(BaseService):
         response: Response = self.session.get(
             self._document_root + path,
             params=file_params,
+            **(
+                {"allow_redirects": kwargs["allow_redirects"]}
+                if "allow_redirects" in kwargs
+                else {}
+            ),
         )
         self._raise_if_error(response)
         response_json = response.json()
+        validator = kwargs.pop("download_url_validator", None)
         package_token = response_json.get("package_token")
         data_token = response_json.get("data_token")
         if data_token and data_token.get("url"):
-            return self.session.get(data_token["url"], params=self.params, **kwargs)
+            url = validator(data_token["url"]) if validator else data_token["url"]
+            return self.session.get(url, params=self.params, **kwargs)
         if package_token and package_token.get("url"):
-            return self.session.get(package_token["url"], params=self.params, **kwargs)
+            url = validator(package_token["url"]) if validator else package_token["url"]
+            return self.session.get(url, params=self.params, **kwargs)
         raise KeyError("'data_token' nor 'package_token'")
 
     def get_app_data(self) -> Any:
@@ -117,6 +132,7 @@ class DriveService(BaseService):
         self,
         file_object: IO[bytes],
         zone: str = CLOUD_DOCS_ZONE,
+        request_params: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         """Get the contentWS endpoint URL to add a new file."""
 
@@ -130,8 +146,11 @@ class DriveService(BaseService):
         file_size: int = file_object.tell()
         file_object.seek(orig_pos, os.SEEK_SET)
 
-        file_params: dict[str, Any] = self.params
-        file_params.update(self._get_token_from_cookie())
+        file_params: dict[str, Any] = dict(
+            self.params if request_params is None else request_params
+        )
+        if request_params is None:
+            file_params.update(self._get_token_from_cookie())
 
         request: Response = self.session.post(
             self._document_root + f"/ws/{zone}/upload/web",
@@ -154,6 +173,7 @@ class DriveService(BaseService):
         document_id: str,
         file_object: IO[bytes],
         zone: str = CLOUD_DOCS_ZONE,
+        request_params: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
         data: dict[str, Any] = {
@@ -186,7 +206,7 @@ class DriveService(BaseService):
 
         request: Response = self.session.post(
             self._document_root + f"/ws/{zone}/update/documents",
-            params=self.params,
+            params=self.params if request_params is None else request_params,
             headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             json=data,
         )
@@ -201,8 +221,16 @@ class DriveService(BaseService):
         **kwargs: Any,
     ) -> None:
         """Send new file to iCloud Drive."""
+        # This public option was historically ignored; keep it from colliding
+        # with the private helper's operation-local parameter snapshot.
+        kwargs.pop("request_params", None)
+        # Keep the upload token on both document requests, without changing the
+        # dictionary shared with the account and its other services. Use one
+        # snapshot even if an HTTP response refreshes the cookie jar mid-upload.
+        upload_params = dict(self.params)
+        upload_params.update(self._get_token_from_cookie())
         document_id, content_url = self._get_upload_contentws_url(
-            file_object=file_object, zone=zone
+            file_object, zone, upload_params
         )
 
         request: Response = self.session.post(
@@ -216,6 +244,7 @@ class DriveService(BaseService):
             document_id,
             file_object,
             zone,
+            upload_params,
             **kwargs,
         )
 
@@ -258,7 +287,7 @@ class DriveService(BaseService):
         self._raise_if_error(request)
         return request.json()
 
-    def rename_items(self, node_id: str, etag: str, name: str) -> Any:
+    def rename_items(self, node_id: str, etag: str, name: str, **kwargs: Any) -> Any:
         """Renames an iCloud Drive node"""
         request: Response = self.session.post(
             self.service_root + "/renameItems",
@@ -272,12 +301,13 @@ class DriveService(BaseService):
                     }
                 ],
             },
+            **kwargs,
         )
         self._raise_if_error(request)
         return request.json()
 
     def move_nodes_to_node(
-        self, nodes: list["DriveNode"], destination: "DriveNode"
+        self, nodes: list["DriveNode"], destination: "DriveNode", **kwargs: Any
     ) -> Any:
         """Moves iCloud Drive node(s) to the specified folder"""
         node_ids = [node.data["drivewsid"] for node in nodes]
@@ -300,11 +330,12 @@ class DriveService(BaseService):
                     for _drivewsid, _etag, _client_id in items
                 ],
             },
+            **kwargs,
         )
         self._raise_if_error(request)
         return request.json()
 
-    def move_items_to_trash(self, node_id: str, etag: str) -> Any:
+    def move_items_to_trash(self, node_id: str, etag: str, **kwargs: Any) -> Any:
         """Moves an iCloud Drive node to the trash bin"""
         # when moving a node to the trash on icloud.com, the clientID is set
         # to the node_id:
@@ -321,6 +352,7 @@ class DriveService(BaseService):
                     }
                 ],
             },
+            **kwargs,
         )
         self._raise_if_error(request)
         return request.json()
@@ -342,7 +374,7 @@ class DriveService(BaseService):
         self._raise_if_error(request)
         return request.json()
 
-    def delete_forever_from_trash(self, node_id: str, etag: str) -> Any:
+    def delete_forever_from_trash(self, node_id: str, etag: str, **kwargs: Any) -> Any:
         """Permanently deletes an iCloud Drive node from the trash bin"""
         request: Response = self.session.post(
             self.service_root + "/deleteItems",
@@ -355,6 +387,7 @@ class DriveService(BaseService):
                     }
                 ],
             },
+            **kwargs,
         )
         self._raise_if_error(request)
         return request.json()
@@ -393,6 +426,10 @@ class DriveService(BaseService):
 
     @staticmethod
     def _raise_if_error(response: Response) -> None:
+        if response.status_code in {301, 302, 303, 307, 308}:
+            raise PyiCloudAPIResponseException(
+                "Drive redirect not followed", response.status_code
+            )
         if not response.ok:
             api_error = PyiCloudAPIResponseException(
                 response.reason, response.status_code
@@ -453,6 +490,8 @@ class DriveNode:
                 node_data = self.connection.get_node_data(
                     self.data["drivewsid"], self.data.get("shareID")
                 )
+                self._children = None
+                self.data.pop("items", None)
                 # Copy to avoid dict mutation during iteration in concurrent access
                 self.data = {**self.data, **node_data}
             if "items" not in self.data:
@@ -463,6 +502,31 @@ class DriveNode:
                 for item_data in self.data["items"].copy()
             ]
         return self._children
+
+    def iter_children(
+        self, *, force: bool = False, max_children: int = 2000
+    ) -> Iterator["DriveNode"]:
+        """Refresh raw inventory; construct a bounded prefix without a child cache."""
+        if (
+            isinstance(max_children, bool)
+            or not isinstance(max_children, int)
+            or not 1 <= max_children <= 2000
+        ):
+            raise ValueError("Invalid child enumeration bound")
+        if force or "items" not in self.data:
+            observed = self.connection.get_node_data(
+                self.data["drivewsid"], self.data.get("shareID")
+            )
+            self._children = None
+            self.data.pop("items", None)
+            if "items" not in observed:
+                raise KeyError("Drive folder inventory unavailable")
+            self.data = {**self.data, **observed}
+        items = self.data.get("items")
+        if not isinstance(items, list):
+            raise ValueError("Invalid Drive folder inventory")
+        for item in items[:max_children]:
+            yield DriveNode(self.connection, item)
 
     def remove(self, child: "DriveNode") -> None:
         """Removes a child from the node."""
@@ -515,8 +579,9 @@ class DriveNode:
     def open(self, **kwargs: Any) -> Response:
         """Gets the node file."""
         # iCloud returns 400 Bad Request for 0-byte files
-        if self.data["size"] == 0:
+        if self._is_empty_file():
             response = Response()
+            response.status_code = 200
             response.raw = io.BytesIO()
             return response
         owner = self.owner_record_name
@@ -525,6 +590,25 @@ class DriveNode:
         return self.connection.get_file(
             self.data["docwsid"], zone=self.data["zone"], **kwargs
         )
+
+    def _is_empty_file(self) -> bool:
+        """Verify identified zero sizes; propagate refresh errors without fallback."""
+        size = self.data.get("size")
+        if isinstance(size, bool) or size not in (0, "0"):
+            return False
+        identifier = self.data.get("drivewsid")
+        if identifier is None:
+            return True
+        fresh = self.connection.get_node_data(identifier, self.data.get("shareID"))
+        if (
+            fresh.get("drivewsid") != identifier
+            or fresh.get("type") != "FILE"
+            or fresh.get("size") is None
+        ):
+            raise PyiCloudAPIResponseException("Invalid refreshed Drive file metadata")
+        self.data = {**self.data, **fresh}
+        size = self.data["size"]
+        return not isinstance(size, bool) and size in (0, "0")
 
     def upload(self, file_object: IO[bytes], **kwargs: Any) -> None:
         """Upload a new file."""
@@ -542,16 +626,16 @@ class DriveNode:
         """Create a new directory directory."""
         return self.connection.create_folders(self.data["drivewsid"], folder)
 
-    def rename(self, name: str) -> Any:
+    def rename(self, name: str, **kwargs: Any) -> Any:
         """Rename an iCloud Drive item."""
         return self.connection.rename_items(
-            self.data["drivewsid"], self.data["etag"], name
+            self.data["drivewsid"], self.data["etag"], name, **kwargs
         )
 
-    def move_to_trash(self) -> Any:
+    def move_to_trash(self, **kwargs: Any) -> Any:
         """Move an iCloud Drive item to the trash bin (Recently Deleted)."""
         return self.connection.move_items_to_trash(
-            self.data["drivewsid"], self.data["etag"]
+            self.data["drivewsid"], self.data["etag"], **kwargs
         )
 
     def delete(self) -> Any:
@@ -567,12 +651,12 @@ class DriveNode:
             )
         raise ValueError(f"'{self.name}' does not appear to be in the Trash.")
 
-    def delete_forever(self) -> Any:
+    def delete_forever(self, **kwargs: Any) -> Any:
         """Permanently deletes an iCloud Drive item from trash."""
         # check to ensure item is in the trash - it should have a "restorePath" property
         if self.data.get("restorePath"):
             return self.connection.delete_forever_from_trash(
-                self.data["drivewsid"], self.data["etag"]
+                self.data["drivewsid"], self.data["etag"], **kwargs
             )
         raise ValueError(
             f"'{self.name}' does not appear to be in the Trash. Please "

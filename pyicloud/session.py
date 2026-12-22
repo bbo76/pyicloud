@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import requests
 from requests.models import Response
 
+from pyicloud._atomic import atomic_path
 from pyicloud.const import (
     CONTENT_TYPE,
     CONTENT_TYPE_JSON,
@@ -70,7 +71,12 @@ def describe_endpoint(url: str | bytes) -> str:
     """
 
     text: str = url.decode("utf-8", "replace") if isinstance(url, bytes) else str(url)
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        # Logging must neither disclose malformed URLs nor replace the
+        # transport's existing error handling with a URL parsing exception.
+        return "<invalid-url>"
     segments: list[str] = [
         "<id>" if segment.isdigit() and len(segment) >= 6 else segment
         for segment in parts.path.split("/")
@@ -138,34 +144,62 @@ class PyiCloudSession(requests.Session):
         self._data = {}
         try:
             with open(self.session_path, encoding="utf-8") as session_f:
-                self._data = load(session_f)
-        except (
-            JSONDecodeError,
-            OSError,
-        ):
+                data = load(session_f)
+            if isinstance(data, dict):
+                self._data = data
+            else:
+                self._logger.info(
+                    "Session file is not a JSON object; ignoring persisted state"
+                )
+        except FileNotFoundError:
             self._logger.info("Session file does not exist")
+        except ValueError:
+            # Includes JSONDecodeError, UnicodeDecodeError, and JSON integer limits.
+            self._logger.info(
+                "Session file has invalid JSON or encoding; ignoring persisted state"
+            )
+        except OSError:
+            self._logger.info(
+                "Session file could not be read; ignoring persisted state"
+            )
 
-    def _save_session_data(self) -> None:
+    def _save_session_data(self, *, raise_errors: bool = False) -> None:
         """Save session_data to file."""
         if self._cookie_directory and not os.path.isdir(self._cookie_directory):
-            os.makedirs(self._cookie_directory, exist_ok=True)
-        with open(self.session_path, "w", encoding="utf-8") as outfile:
-            # Copy to avoid dict mutation during concurrent access
-            dump(
-                {
-                    key: value
-                    for key, value in dict(self._data).items()
-                    if key not in NON_PERSISTED_SESSION_KEYS
-                },
-                outfile,
-            )
-            self.logger.debug("Saved session data to file: %s", self.session_path)
+            try:
+                os.makedirs(self._cookie_directory, exist_ok=True)
+            except OSError as exc:
+                self.logger.warning("Failed to create cookie directory: %s", exc)
+                if raise_errors:
+                    raise
+                return
+        try:
+            with (
+                atomic_path(self.session_path) as temporary,
+                open(temporary, "w", encoding="utf-8") as outfile,
+            ):
+                # Copy to avoid dict mutation during concurrent access
+                dump(
+                    {
+                        key: value
+                        for key, value in dict(self._data).items()
+                        if key not in NON_PERSISTED_SESSION_KEYS
+                    },
+                    outfile,
+                )
+                self.logger.debug("Saved session data to file: %s", self.session_path)
+        except (OSError, ValueError) as exc:
+            self.logger.warning("Failed to save session data: %s", exc)
+            if raise_errors:
+                raise
 
         try:
             cast(PyiCloudCookieJar, self.cookies).save()
             self.logger.debug("Saved cookies data to file: %s", self.cookiejar_path)
         except (OSError, ValueError) as exc:
             self.logger.warning("Failed to save cookies data: %s", exc)
+            if raise_errors:
+                raise
 
     def clear_persistence(self, remove_files: bool = True) -> None:
         """Clear persisted session and cookie state."""
@@ -183,13 +217,14 @@ class PyiCloudSession(requests.Session):
         self._data = {}
 
         if remove_files:
-            for persisted_path in (self.cookiejar_path, self.session_path):
-                try:
-                    os.remove(persisted_path)
-                except FileNotFoundError:
-                    continue
+            for suffix in ("cookiejar", "session"):
+                for persisted_path in self._storage_paths(suffix):
+                    try:
+                        os.remove(persisted_path)
+                    except FileNotFoundError:
+                        continue
         else:
-            self._save_session_data()
+            self._save_session_data(raise_errors=True)
 
     def _update_session_data(self, response: Response) -> None:
         """Update session_data with new data."""
@@ -297,7 +332,7 @@ class PyiCloudSession(requests.Session):
         self.logger.debug(
             "%s %s",
             method,
-            url,
+            describe_endpoint(url),
         )
         try:
             response: Response = super().request(
@@ -321,7 +356,7 @@ class PyiCloudSession(requests.Session):
         self.logger.debug(
             "%s %s",
             method,
-            url,
+            describe_endpoint(url),
         )
 
         try:
@@ -390,6 +425,7 @@ class PyiCloudSession(requests.Session):
             raise PyiCloudAPIResponseException(
                 reason=err.response.text,
                 code=err.response.status_code,
+                response=err.response,
             ) from err
         if isinstance(
             err,
@@ -531,17 +567,36 @@ class PyiCloudSession(requests.Session):
     @property
     def cookiejar_path(self) -> str:
         """Get path for cookiejar file."""
-        return path.join(
-            self._cookie_directory,
-            "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".cookiejar",
-        )
+        return self._storage_path("cookiejar")
 
     @property
     def session_path(self) -> str:
         """Get path for session data file."""
-        return path.join(
+        return self._storage_path("session")
+
+    def _storage_paths(self, suffix: str) -> list[str]:
+        """Candidate session file paths, canonical first."""
+        canonical = path.join(
             self._cookie_directory,
             "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".session",
+            + f".{suffix}",
         )
+        legacy = path.join(
+            self._cookie_directory,
+            "".join([
+                c
+                for c in getattr(self.service, "_apple_id_input", "")
+                if match(r"\w", c)
+            ])
+            + f".{suffix}",
+        )
+        return [canonical] if legacy == canonical else [canonical, legacy]
+
+    def _storage_path(self, suffix: str) -> str:
+        """Resolve a session file, falling back to a pre-normalisation name."""
+        canonical, *legacy_paths = self._storage_paths(suffix)
+        if legacy_paths and not path.exists(canonical):
+            for legacy in legacy_paths:
+                if path.exists(legacy):
+                    return legacy
+        return canonical

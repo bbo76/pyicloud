@@ -11,6 +11,35 @@ reminders = api.reminders
 The high-level Reminders service exposes typed list, reminder, alarm, hashtag,
 attachment, and recurrence-rule models for both snapshot reads and mutations.
 
+## Shared list routing
+
+Discovery includes available shared lists with `scope`, `zone_name` and
+`zone_owner` metadata. Pass the full list model to `list_reminders()` or `create()`
+when IDs might collide across zones. String IDs are supported when their route
+is unique; ambiguous IDs are rejected rather than choosing a zone silently.
+
+Fetched reminders and linked records retain their route for later reads/writes.
+For a single shared reminder, use
+`reminders.get(reminder_id, list_context=shared_list)` explicitly. The CLI preserves
+successful private lookups and searches shared list contexts after a private miss;
+several shared matches are rejected. For explicit scope selection (including an
+ID that also exists privately), use the library with a list context.
+
+Unavailable shared zones or rejected shared pages do not hide usable private lists
+or later shares; authentication failures still propagate. Targeted string-ID route
+discovery reads routing metadata without decoding unrelated membership payloads.
+Completed list snapshots replace the route cache; partial iteration does not
+invalidate a prior complete snapshot. Caller-supplied linked children must belong
+to the same resolved scope and zone as the parent before mutation is submitted.
+
+String-ID routing uses the most recent fully consumed, successful discovery
+snapshot. A cached match does not trigger another discovery, so a newly shared
+list with the same ID is not detected until you refresh with
+`list(reminders.lists())`. Refresh before using string IDs when sharing or access
+has changed, or pass the intended list model explicitly. Incomplete discovery
+retains the prior snapshot and is not proof that a cached share remains accessible.
+Older overlapping iterators cannot overwrite a newer completed snapshot.
+
 _List reminder lists:_
 
 ```python
@@ -25,7 +54,7 @@ reminders = api.reminders
 
 target_list = next(iter(reminders.lists()), None)
 if target_list:
-    for reminder in reminders.reminders(list_id=target_list.id):
+    for reminder in reminders.reminders(list_id=target_list):
         print(reminder.id, reminder.title, reminder.completed)
 
 for reminder in reminders.reminders():
@@ -54,7 +83,7 @@ if target_list is None:
     raise RuntimeError("No reminder lists found")
 
 created = reminders.create(
-    list_id=target_list.id,
+    list_id=target_list,
     title="Buy milk",
     desc="2 percent",
     due_date=datetime.now(timezone.utc) + timedelta(days=1),
@@ -64,7 +93,7 @@ created = reminders.create(
 
 reminders.complete(created)
 
-fresh = reminders.get(created.id)
+fresh = reminders.get(created.id, list_context=created)
 reminders.delete(fresh)
 ```
 
@@ -94,7 +123,7 @@ if target_list is None:
     raise RuntimeError("No reminder lists found")
 
 result = api.reminders.list_reminders(
-    list_id=target_list.id,
+    list_id=target_list,
     include_completed=True,
     results_limit=200,
 )
@@ -103,6 +132,20 @@ print(len(result.reminders))
 print(result.alarms.keys())
 print(result.attachments.keys())
 print(result.hashtags.keys())
+```
+
+`results_limit` is the CloudKit page size, not a cap: by default every page of
+the list is fetched. For bounded reads, pass `max_reminders` to stop paging once
+that many live reminders of the list were read (related records such as alarms
+may then be partial), and `download_assets=False` to skip the per-reminder
+Urgent alarm asset download (`urgent` then carries only its checksum):
+
+```python
+preview = api.reminders.list_reminders(
+    list_id=target_list,
+    max_reminders=20,
+    download_assets=False,
+)
 ```
 
 `list_reminders()` returns a `ListRemindersResult` containing:
@@ -163,10 +206,16 @@ for row in reminders.alarms_for(reminder):
     print(row.alarm.id, row.trigger.id if row.trigger else None)
 ```
 
+Existing vehicle alarms are returned as `VehicleTrigger` records. Their optional
+`event` is the CloudKit integer code. The API supports reading these triggers.
+
 _Add hashtags, URL attachments, and recurrence rules:_
 
 ```python
-from pyicloud.services.reminders.models import RecurrenceFrequency
+from pyicloud.services.reminders.models import (
+    RecurrenceDayOfWeek,
+    RecurrenceFrequency,
+)
 
 reminders = api.reminders
 reminder = next(iter(reminders.reminders()), None)
@@ -182,6 +231,13 @@ rule = reminders.create_recurrence_rule(
     reminder,
     frequency=RecurrenceFrequency.WEEKLY,
     interval=1,
+    days_of_the_week=[
+        RecurrenceDayOfWeek(day_of_the_week=2),
+        RecurrenceDayOfWeek(day_of_the_week=3),
+        RecurrenceDayOfWeek(day_of_the_week=4),
+        RecurrenceDayOfWeek(day_of_the_week=5),
+        RecurrenceDayOfWeek(day_of_the_week=6),
+    ],
 )
 
 print(reminders.tags_for(reminder))
@@ -255,8 +311,16 @@ Reminders caveats:
   hashtag names as effectively read-only in some live flows, so rename behavior
   may not be reflected consistently outside the API.
 - `RecurrenceFrequency` values mirror Apple's wire encoding, which is
-  zero-based (`DAILY=0`, `WEEKLY=1`, `MONTHLY=2`, `YEARLY=3`). Earlier releases
-  were one-based and wrote every frequency one step late on the wire.
+  zero-based (`DAILY=0`, `WEEKLY=1`, `MONTHLY=2`, `YEARLY=3`, `HOURLY=4`).
+  `HOURLY` exists only in Reminders: EventKit has no hourly frequency and
+  treats it as daily. Earlier releases were one-based and wrote every
+  frequency one step late on the wire.
+- Selector lists narrow when a recurrence fires. `days_of_the_week` holds
+  `RecurrenceDayOfWeek` entries (1 Sunday ... 7 Saturday, with an optional
+  week number for "the first Monday"); `days_of_the_month`,
+  `months_of_the_year`, `weeks_of_the_year`, `days_of_the_year`, and
+  `set_positions` hold integers. On update, `None` leaves a selector
+  unchanged and an empty list clears it.
 - Early reminders (`set_early_reminders()`) live in the reminder record's
   `DueDateDeltaAlertsData` field, not in alarm records. The payload carries a
   per-account identifier: a value the Reminders app already wrote is reused,
@@ -329,6 +393,17 @@ icloud reminders changes --username you@example.com --since PREVIOUS_CURSOR
 icloud reminders sync-cursor --username you@example.com
 ```
 
+On an account whose CloudKit `Reminders` zone does not exist yet (for example,
+an account that has never opened the modern Reminders app or is still on legacy
+Reminders), the read-only CLI commands (`lists`, `list`, `snapshot`, `changes`,
+and `sync-cursor`) catch `RemindersZoneNotFoundError`, return empty results
+(`[]`, an empty snapshot, or an empty cursor `""` — printing a blank line in
+text mode for `sync-cursor`), and exit with status `0` instead of aborting.
+Because this output is intentionally indistinguishable from a genuinely empty
+account, script consumers that need to differentiate an uninitialized Reminders
+zone from an empty one should call `RemindersService` directly in Python and
+handle `RemindersZoneNotFoundError`.
+
 _Work with reminder sub-records:_
 
 ```bash
@@ -346,7 +421,8 @@ icloud reminders attachment create-url REMINDER_ID \
 icloud reminders recurrence create REMINDER_ID \
   --username you@example.com \
   --frequency weekly \
-  --interval 1
+  --interval 1 \
+  --days-of-week "2,3,4,5,6"
 ```
 
 The reminder CLI is organized as core commands plus `alarm`, `hashtag`,

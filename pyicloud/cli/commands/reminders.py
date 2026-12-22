@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from typing import Any, TypeVar, cast
@@ -11,6 +12,11 @@ from pydantic import ValidationError
 import typer
 
 from pyicloud.base import PyiCloudService
+from pyicloud.cli.command_options import (
+    CommandOptions,
+    with_command_options,
+    with_option_bundle,
+)
 from pyicloud.cli.context import (
     CLIAbort,
     CLIState,
@@ -32,15 +38,25 @@ from pyicloud.cli.options import (
     store_command_options,
 )
 from pyicloud.cli.output import console_kv_table, console_table, format_color_value
-from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
+from pyicloud.services.reminders.exceptions import (
+    RemindersApiError,
+    RemindersAuthError,
+    RemindersZoneNotFoundError,
+)
 from pyicloud.services.reminders.models import (
     AlarmWithTrigger,
     EarlyReminder,
     EarlyReminderUnit,
     ImageAttachment,
+    ListRemindersResult,
+    LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
+    RecurrenceRule,
     Reminder,
+    ReminderChangeEvent,
+    RemindersList,
     URLAttachment,
 )
 from pyicloud.services.reminders.service import Attachment
@@ -168,11 +184,134 @@ def _reminders_call(api: PyiCloudService, fn: Callable[[], Any]) -> Any:
         raise CLIAbort(str(err)) from err
 
 
+def _empty_list_reminders_result() -> ListRemindersResult:
+    """Return an empty compound snapshot for accounts without a Reminders zone."""
+
+    return ListRemindersResult(
+        reminders=[],
+        alarms={},
+        triggers={},
+        attachments={},
+        hashtags={},
+        recurrence_rules={},
+    )
+
+
+def _is_uninitialised_private_zone(err: RemindersZoneNotFoundError) -> bool:
+    """Whether a missing-zone error is the account's own uncreated zone.
+
+    Shared zones carry another owner's record name in the error payload;
+    losing one (e.g. a revoked share) is a real failure for the requested
+    list, not an empty account.
+    """
+
+    payload = err.payload
+    if isinstance(payload, dict):
+        zone_id = payload.get("zoneID")
+        if isinstance(zone_id, dict) and zone_id.get("ownerRecordName"):
+            return False
+    return err.zone_name in (None, "Reminders")
+
+
+def _reminders_read_call(
+    api: PyiCloudService,
+    fn: Callable[[], TRelated],
+    *,
+    default: TRelated,
+    has_progress: Callable[[], bool] | None = None,
+) -> TRelated:
+    """Wrap read-only reminder calls, returning ``default`` if the zone is missing.
+
+    The empty fallback applies only to the account's own uninitialised
+    private zone, and only when the read has not already produced results:
+    a failure after progress is reported instead of discarding them.
+    """
+
+    try:
+        return cast(
+            TRelated,
+            service_call(REMINDERS, fn, account_name=api.account_name),
+        )
+    except RemindersZoneNotFoundError as err:
+        if (has_progress is not None and has_progress()) or not (
+            _is_uninitialised_private_zone(err)
+        ):
+            raise CLIAbort(str(err)) from err
+        return default
+    except (
+        LookupError,
+        ValidationError,
+        RemindersApiError,
+        RemindersAuthError,
+    ) as err:
+        raise CLIAbort(str(err)) from err
+
+
+def _reminders_read_iter_call(
+    api: PyiCloudService,
+    fn: Callable[[], Iterable[TRelated]],
+    *,
+    default: list[TRelated],
+) -> list[TRelated]:
+    """Materialise an iterable read, preserving failures after progress."""
+
+    collected: list[TRelated] = []
+
+    def collect() -> list[TRelated]:
+        collected.clear()
+        for item in fn():
+            collected.append(item)
+        return collected
+
+    return _reminders_read_call(
+        api,
+        collect,
+        default=default,
+        has_progress=lambda: bool(collected),
+    )
+
+
+def _shared_reminder_matches(reminders: Any, reminder_id: str) -> list[Reminder]:
+    """Probe explicit shared contexts, retaining all matching zone identities."""
+    matches: dict[tuple[str, str, str | None, str], Reminder] = {}
+    for context in reminders.lists():
+        if getattr(context, "scope", "private") != "shared":
+            continue
+        try:
+            reminder = reminders.get(reminder_id, list_context=context)
+        except (LookupError, RemindersApiError):
+            continue
+        identity = (
+            reminder.scope,
+            reminder.zone_name,
+            reminder.zone_owner,
+            reminder.id,
+        )
+        matches[identity] = reminder
+    return list(matches.values())
+
+
 def _resolve_reminder(api: PyiCloudService, reminder_id: str) -> Reminder:
     """Return one reminder by id."""
 
     reminders = _reminders_service(api)
-    return cast(Reminder, _reminders_call(api, lambda: reminders.get(reminder_id)))
+
+    def resolve() -> Reminder:
+        """Preserve private lookups; only a missing record probes shared contexts."""
+        try:
+            return cast(Reminder, reminders.get(reminder_id))
+        except LookupError as private_error:
+            matches = _shared_reminder_matches(reminders, reminder_id)
+            if len(matches) > 1:
+                raise CLIAbort(
+                    "Ambiguous shared reminder ID; "
+                    "use a list context through the library"
+                ) from private_error
+            if not matches:
+                raise private_error
+            return matches[0]
+
+    return cast(Reminder, _reminders_call(api, resolve))
 
 
 def _list_reminder_rows(
@@ -188,32 +327,44 @@ def _list_reminder_rows(
     reminders = _reminders_service(api)
     results_limit = max(limit, 200)
     if list_id:
-        snapshot = _reminders_call(
+        snapshot: ListRemindersResult = _reminders_read_call(
             api,
             lambda: reminders.list_reminders(
                 list_id=_normalize_prefixed_id(list_id, "List"),
                 include_completed=include_completed,
                 results_limit=results_limit,
             ),
+            default=_empty_list_reminders_result(),
         )
-        return cast(list[Reminder], snapshot.reminders[:limit])
+        return snapshot.reminders[:limit]
 
     rows: list[Reminder] = []
-    seen_ids: set[str] = set()
-    for reminder_list in _reminders_call(api, lambda: list(reminders.lists())):
+    seen_ids: set[tuple[str, str, str | None, str]] = set()
+    reminder_lists: list[RemindersList] = _reminders_read_iter_call(
+        api,
+        reminders.lists,
+        default=[],
+    )
+    for reminder_list in reminder_lists:
         snapshot = _reminders_call(
             api,
             partial(
                 reminders.list_reminders,
-                list_id=reminder_list.id,
+                list_id=reminder_list,
                 include_completed=include_completed,
                 results_limit=results_limit,
             ),
         )
         for reminder in snapshot.reminders:
-            if reminder.id in seen_ids:
+            identity = (
+                reminder.scope,
+                reminder.zone_name,
+                reminder.zone_owner,
+                reminder.id,
+            )
+            if identity in seen_ids:
                 continue
-            seen_ids.add(reminder.id)
+            seen_ids.add(identity)
             rows.append(reminder)
             if len(rows) >= limit:
                 return rows
@@ -263,6 +414,71 @@ def _frequency_label(frequency: RecurrenceFrequency | None) -> str | None:
     if frequency is None:
         return None
     return frequency.name.lower()
+
+
+_DAY_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+_RECURRENCE_SELECTOR_LABELS = (
+    ("month days", "days_of_the_month"),
+    ("months", "months_of_the_year"),
+    ("weeks", "weeks_of_the_year"),
+    ("year days", "days_of_the_year"),
+    ("positions", "set_positions"),
+)
+
+
+def _recurrence_selectors_label(rule: RecurrenceRule) -> str:
+    """Summarize the selector fields of one recurrence rule."""
+
+    parts: list[str] = []
+    if rule.days_of_the_week:
+        parts.append(
+            "days: "
+            + ",".join(
+                _DAY_NAMES[day.day_of_the_week - 1]
+                + (f"+{day.week_number}" if day.week_number else "")
+                for day in rule.days_of_the_week
+            )
+        )
+    for label, attr_name in _RECURRENCE_SELECTOR_LABELS:
+        values = getattr(rule, attr_name)
+        if values:
+            parts.append(f"{label}: {','.join(str(value) for value in values)}")
+    return "; ".join(parts) or "-"
+
+
+def _parse_int_csv(raw: str | None) -> list[int] | None:
+    """Parse a comma-separated integer option, preserving an explicit empty list."""
+
+    if raw is None:
+        return None
+    try:
+        return [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError as exc:
+        raise CLIAbort(f"Invalid integer list: {raw!r}") from exc
+
+
+def _parse_days_of_week(raw: str | None) -> list[RecurrenceDayOfWeek] | None:
+    """Parse ``day[:week],...`` into day-of-week entries."""
+
+    if raw is None:
+        return None
+    days: list[RecurrenceDayOfWeek] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        day_text, _, week_text = token.partition(":")
+        try:
+            days.append(
+                RecurrenceDayOfWeek(
+                    day_of_the_week=int(day_text),
+                    week_number=int(week_text) if week_text else 0,
+                )
+            )
+        except ValueError as exc:
+            raise CLIAbort(f"Invalid day-of-week entry: {token!r}") from exc
+    return days
 
 
 _EARLY_REMINDER_UNITS = {
@@ -356,7 +572,11 @@ def reminders_lists(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload = _reminders_call(api, lambda: list(reminders.lists()))
+    payload: list[RemindersList] = _reminders_read_iter_call(
+        api,
+        reminders.lists,
+        default=[],
+    )
     if state.json_output:
         state.write_json(payload)
         return
@@ -850,13 +1070,14 @@ def reminders_snapshot(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload = _reminders_call(
+    payload: ListRemindersResult = _reminders_read_call(
         api,
         lambda: reminders.list_reminders(
             list_id=_normalize_prefixed_id(list_id, "List"),
             include_completed=include_completed,
             results_limit=results_limit,
         ),
+        default=_empty_list_reminders_result(),
     )
     if state.json_output:
         state.write_json(payload)
@@ -921,10 +1142,11 @@ def reminders_changes(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload = _reminders_call(
+    payload: list[ReminderChangeEvent] = _reminders_read_iter_call(
         api,
-        lambda: list(reminders.iter_changes(since=since))[:limit],
-    )
+        lambda: reminders.iter_changes(since=since),
+        default=[],
+    )[:limit]
     if state.json_output:
         state.write_json(payload)
         return
@@ -971,8 +1193,27 @@ def reminders_sync_cursor(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    cursor = _reminders_call(api, reminders.sync_cursor)
+    cursor: str = _reminders_read_call(api, reminders.sync_cursor, default="")
     _sync_cursor_payload(state, cursor)
+
+
+def _alarm_rows(payload: list[AlarmWithTrigger]) -> list[tuple[Any, ...]]:
+    """Build table rows for reminder alarms and their optional triggers."""
+
+    rows: list[tuple[Any, ...]] = []
+    for row in payload:
+        trigger = row.trigger
+        location = trigger if isinstance(trigger, LocationTrigger) else None
+        rows.append((
+            row.alarm.id,
+            trigger.id if trigger else None,
+            type(trigger).__name__.removesuffix("Trigger") if trigger else None,
+            location.title if location else None,
+            location.address if location else None,
+            location.radius if location else None,
+            _proximity_label(location.proximity if location else None),
+        ))
+    return rows
 
 
 @alarm_app.command("list")
@@ -1007,28 +1248,20 @@ def reminders_alarm_list(
     if state.json_output:
         state.write_json(payload)
         return
+    rows = _alarm_rows(payload)
     state.console.print(
         console_table(
             "Reminder Alarms",
             [
                 "Alarm ID",
                 "Trigger ID",
+                "Type",
                 "Title",
                 "Address",
                 "Radius",
                 "Proximity",
             ],
-            [
-                (
-                    row.alarm.id,
-                    row.trigger.id if row.trigger else None,
-                    row.trigger.title if row.trigger else None,
-                    row.trigger.address if row.trigger else None,
-                    row.trigger.radius if row.trigger else None,
-                    _proximity_label(row.trigger.proximity if row.trigger else None),
-                )
-                for row in payload
-            ],
+            rows,
         )
     )
 
@@ -1514,13 +1747,24 @@ def reminders_recurrence_list(
     reminders = _reminders_service(api)
     reminder = _resolve_reminder(api, reminder_id)
     payload = _reminders_call(api, lambda: reminders.recurrence_rules_for(reminder))
+    if any(row.frequency_invalid for row in payload):
+        raise CLIAbort(
+            "iCloud returned a recurrence rule with an unrecognised frequency."
+        )
     if state.json_output:
         state.write_json(payload)
         return
     state.console.print(
         console_table(
             "Reminder Recurrence Rules",
-            ["ID", "Frequency", "Interval", "Occurrence Count", "First Day"],
+            [
+                "ID",
+                "Frequency",
+                "Interval",
+                "Occurrence Count",
+                "First Day",
+                "Selectors",
+            ],
             [
                 (
                     row.id,
@@ -1528,6 +1772,7 @@ def reminders_recurrence_list(
                     row.interval,
                     row.occurrence_count,
                     row.first_day_of_week,
+                    _recurrence_selectors_label(row),
                 )
                 for row in payload
             ],
@@ -1535,9 +1780,53 @@ def reminders_recurrence_list(
     )
 
 
+@dataclass(frozen=True)
+class _RecurrenceSelectorOptions:
+    """Shared recurrence selector flags for the create and update commands."""
+
+    days_of_week: str | None = typer.Option(
+        None,
+        "--days-of-week",
+        help='Comma-separated day[:week] entries, e.g. "2,3,4" or "2:1".',
+    )
+    days_of_month: str | None = typer.Option(
+        None,
+        "--days-of-month",
+        help="Comma-separated days of the month.",
+    )
+    months_of_year: str | None = typer.Option(
+        None,
+        "--months-of-year",
+        help="Comma-separated months (1-12).",
+    )
+    weeks_of_year: str | None = typer.Option(
+        None,
+        "--weeks-of-year",
+        help="Comma-separated weeks of the year.",
+    )
+    days_of_year: str | None = typer.Option(
+        None,
+        "--days-of-year",
+        help="Comma-separated days of the year.",
+    )
+    set_positions: str | None = typer.Option(
+        None,
+        "--set-positions",
+        help="Comma-separated positions within the recurrence set.",
+    )
+
+
 @recurrence_app.command("create")
+@partial(
+    with_option_bundle,
+    bundle_type=_RecurrenceSelectorOptions,
+    parameter_name="selectors",
+)
+@with_command_options
 def reminders_recurrence_create(
     ctx: typer.Context,
+    common: CommandOptions,
+    selectors: _RecurrenceSelectorOptions,
     reminder_id: str = typer.Argument(..., help=_REMINDER_ID_HELP),
     frequency: RecurrenceFrequencyChoice = typer.Option(
         RecurrenceFrequencyChoice.DAILY,
@@ -1558,26 +1847,16 @@ def reminders_recurrence_create(
         max=6,
         help="First day of week; 0 is Sunday.",
     ),
-    username: UsernameOption = None,
-    session_dir: SessionDirOption = None,
-    http_proxy: HttpProxyOption = None,
-    https_proxy: HttpsProxyOption = None,
-    no_verify_ssl: NoVerifySslOption = False,
-    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
-    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Create a recurrence rule on one reminder."""
 
-    store_command_options(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
+    parsed_days_of_week = _parse_days_of_week(selectors.days_of_week)
+    parsed_days_of_month = _parse_int_csv(selectors.days_of_month)
+    parsed_months_of_year = _parse_int_csv(selectors.months_of_year)
+    parsed_weeks_of_year = _parse_int_csv(selectors.weeks_of_year)
+    parsed_days_of_year = _parse_int_csv(selectors.days_of_year)
+    parsed_set_positions = _parse_int_csv(selectors.set_positions)
+    common.store(ctx)
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
@@ -1590,6 +1869,12 @@ def reminders_recurrence_create(
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=parsed_days_of_week,
+            days_of_the_month=parsed_days_of_month,
+            months_of_the_year=parsed_months_of_year,
+            weeks_of_the_year=parsed_weeks_of_year,
+            days_of_the_year=parsed_days_of_year,
+            set_positions=parsed_set_positions,
         ),
     )
     if state.json_output:
@@ -1599,8 +1884,16 @@ def reminders_recurrence_create(
 
 
 @recurrence_app.command("update")
+@partial(
+    with_option_bundle,
+    bundle_type=_RecurrenceSelectorOptions,
+    parameter_name="selectors",
+)
+@with_command_options
 def reminders_recurrence_update(
     ctx: typer.Context,  # noqa: S107
+    common: CommandOptions,
+    selectors: _RecurrenceSelectorOptions,
     reminder_id: str = typer.Argument(..., help=_REMINDER_ID_HELP),
     rule_id: str = typer.Argument(..., help="Recurrence rule id."),
     frequency: RecurrenceFrequencyChoice | None = typer.Option(
@@ -1627,32 +1920,33 @@ def reminders_recurrence_update(
         max=6,
         help="First day of week; 0 is Sunday.",
     ),
-    username: UsernameOption = None,
-    session_dir: SessionDirOption = None,
-    http_proxy: HttpProxyOption = None,
-    https_proxy: HttpsProxyOption = None,
-    no_verify_ssl: NoVerifySslOption = False,
-    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
-    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Update one recurrence rule."""
 
+    parsed_days_of_week = _parse_days_of_week(selectors.days_of_week)
+    parsed_days_of_month = _parse_int_csv(selectors.days_of_month)
+    parsed_months_of_year = _parse_int_csv(selectors.months_of_year)
+    parsed_weeks_of_year = _parse_int_csv(selectors.weeks_of_year)
+    parsed_days_of_year = _parse_int_csv(selectors.days_of_year)
+    parsed_set_positions = _parse_int_csv(selectors.set_positions)
     if all(
         value is None
-        for value in (frequency, interval, occurrence_count, first_day_of_week)
+        for value in (
+            frequency,
+            interval,
+            occurrence_count,
+            first_day_of_week,
+            parsed_days_of_week,
+            parsed_days_of_month,
+            parsed_months_of_year,
+            parsed_weeks_of_year,
+            parsed_days_of_year,
+            parsed_set_positions,
+        )
     ):
         raise CLIAbort("No recurrence updates were requested.")
 
-    store_command_options(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
+    common.store(ctx)
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
@@ -1673,6 +1967,12 @@ def reminders_recurrence_update(
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=parsed_days_of_week,
+            days_of_the_month=parsed_days_of_month,
+            months_of_the_year=parsed_months_of_year,
+            weeks_of_the_year=parsed_weeks_of_year,
+            days_of_the_year=parsed_days_of_year,
+            set_positions=parsed_set_positions,
         ),
     )
     if frequency is not None:
@@ -1683,6 +1983,18 @@ def reminders_recurrence_update(
         recurrence_rule.occurrence_count = occurrence_count
     if first_day_of_week is not None:
         recurrence_rule.first_day_of_week = first_day_of_week
+    if parsed_days_of_week is not None:
+        recurrence_rule.days_of_the_week = parsed_days_of_week
+    if parsed_days_of_month is not None:
+        recurrence_rule.days_of_the_month = parsed_days_of_month
+    if parsed_months_of_year is not None:
+        recurrence_rule.months_of_the_year = parsed_months_of_year
+    if parsed_weeks_of_year is not None:
+        recurrence_rule.weeks_of_the_year = parsed_weeks_of_year
+    if parsed_days_of_year is not None:
+        recurrence_rule.days_of_the_year = parsed_days_of_year
+    if parsed_set_positions is not None:
+        recurrence_rule.set_positions = parsed_set_positions
     if state.json_output:
         state.write_json(recurrence_rule)
         return

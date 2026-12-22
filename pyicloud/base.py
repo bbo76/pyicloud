@@ -10,7 +10,7 @@ from os import chmod, environ, makedirs, path, umask
 from tempfile import gettempdir
 from threading import Event
 import time
-from typing import Any, Optional, cast
+from typing import Any, NoReturn, Optional, cast
 from urllib.parse import urlparse
 from uuid import uuid1
 
@@ -27,6 +27,11 @@ from requests import HTTPError
 from requests.models import Response
 import srp
 
+from pyicloud._auth_protocol import (
+    accepted_security_code_conflict,
+    accepted_security_code_repair,
+    build_auth_headers,
+)
 from pyicloud.common.cloudkit.base import CloudKitExtraMode
 from pyicloud.const import (
     ACCOUNT_NAME,
@@ -49,6 +54,7 @@ from pyicloud.exceptions import (
     PyiCloudSecurityKeyTimeoutException,
     PyiCloudServiceNotActivatedException,
     PyiCloudServiceUnavailable,
+    PyiCloudTrustedDeviceChallengeRequiredException,
     PyiCloudTrustedDevicePromptException,
     PyiCloudTrustedDeviceVerificationException,
 )
@@ -69,10 +75,10 @@ from pyicloud.services import (
     RemindersService,
     UbiquityService,
 )
-from pyicloud.services import (  # pylint: disable=useless-import-alias
-    AppleDevice as AppleDevice,
+from pyicloud.services.find_my import (
+    DEFAULT_REFRESH_INTERVAL,
+    AppleDevice,
 )
-from pyicloud.services.findmyiphone import DEFAULT_REFRESH_INTERVAL
 from pyicloud.services.invites import InvitesService
 from pyicloud.services.mail import MailService
 from pyicloud.services.notes import NotesService
@@ -89,9 +95,38 @@ from pyicloud.utils import (
 )
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
+
+
+def _auth_error_status(error: BaseException) -> int | None:
+    """Return an HTTP status carried by an API or HTTP error, if any."""
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _is_auth_server_error(error: BaseException) -> bool:
+    """Whether an authentication failure came from an Apple 5xx response."""
+    status = _auth_error_status(error)
+    return status is not None and 500 <= status < 600
+
+
+def _raise_auth_server_error(error: BaseException) -> NoReturn:
+    """Surface an Apple 5xx during authentication without blaming the caller."""
+    response = getattr(error, "response", None)
+    status = _auth_error_status(error)
+    raise PyiCloudAPIResponseException(
+        f"Apple authentication service error (HTTP {status}).",
+        status,
+        response,
+    ) from error
+
+
 PCS_SLEEP_TIME: int = 5
 PCS_MAX_RETRIES: int = 10
 PCS_ACCESS_ERROR: str = "Unable to request PCS access!"
+PCS_GRANT_TTL: int = 6 * 60 * 60
 
 _HEADERS: dict[str, str] = {
     "User-Agent": (
@@ -227,6 +262,31 @@ class PhoneNumberVerification:
         return None
 
 
+def _is_server_error(error: Exception) -> bool:
+    """Return True if the error represents an HTTP 5xx server failure."""
+    if isinstance(error, PyiCloudServiceUnavailable):
+        return True
+    if isinstance(error, PyiCloudAPIResponseException):
+        if isinstance(error.code, int) and error.code >= 500:
+            return True
+        if (
+            isinstance(error.code, str)
+            and error.code.isdigit()
+            and int(error.code) >= 500
+        ):
+            return True
+        if (
+            error.response is not None
+            and getattr(error.response, "status_code", 0) >= 500
+        ):
+            return True
+    return bool(
+        isinstance(error, HTTPError)
+        and error.response is not None
+        and getattr(error.response, "status_code", 0) >= 500
+    )
+
+
 class PyiCloudService:
     """
     A base authentication class for the iCloud service. Handles the
@@ -285,6 +345,11 @@ class PyiCloudService:
         upload_hydration_interval: float = UPLOAD_HYDRATION_INTERVAL,
     ) -> None:
         """Initialize a service session for one Apple ID account."""
+        # Apple Account identifiers are case-insensitive and may be pasted with
+        # surrounding whitespace; use one canonical form for authentication. The
+        # identifier as given is kept so existing session files still resolve.
+        self._apple_id_input: str = apple_id
+        apple_id = apple_id.strip().lower()
         self._is_china_mainland: bool = (
             environ.get("ICLOUD_CHINA", "0") == "1"
             if china_mainland is None
@@ -343,6 +408,7 @@ class PyiCloudService:
         self.params = _params
 
         self._webservices: dict[str, dict[str, Any]] | None = None
+        self._pcs_granted: dict[str, float] = {}
 
         self._account: AccountService | None = None
         self._calendar: CalendarService | None = None
@@ -384,6 +450,7 @@ class PyiCloudService:
         if pause_2fa is None:
             pause_2fa = self._pause_2fa
 
+        self._pcs_granted.clear()
         login_successful = False
         if self._try_reuse_cached_session(force_refresh, pause_2fa):
             login_successful = True
@@ -412,10 +479,14 @@ class PyiCloudService:
             return False
         try:
             self.data = self._validate_token()
-        except (
-            PyiCloudAPIResponseException,
-            PyiCloudAuthRequiredException,
-        ):
+        except PyiCloudAPIResponseException as error:
+            # A 5xx from /validate says nothing about the cached token. Reusing
+            # it after an outage is preferable to a full reauthentication storm.
+            if _is_auth_server_error(error):
+                _raise_auth_server_error(error)
+            LOGGER.debug("Invalid authentication token, will log in from scratch.")
+            return False
+        except PyiCloudAuthRequiredException:
             LOGGER.debug("Invalid authentication token, will log in from scratch.")
             return False
         if not self.is_trusted_session and not pause_2fa:
@@ -500,6 +571,7 @@ class PyiCloudService:
         self._two_factor_delivery_method = "unknown"
         self._two_factor_delivery_notice = None
         self._webservices = None
+        self._pcs_granted.clear()
         self._account = None
         self._calendar = None
         self._contacts = None
@@ -518,8 +590,11 @@ class PyiCloudService:
     def _clear_trusted_device_bridge_state(self) -> None:
         """Close any active trusted-device bridge session and clear in-memory state."""
 
+        self._two_factor_code_requested = False
         if self._trusted_device_bridge_state is not None:
-            self._trusted_device_bridge.close(self._trusted_device_bridge_state)
+            state = self._trusted_device_bridge_state
+            self._trusted_device_bridge_state = None
+            self._trusted_device_bridge.close(state)
         self._trusted_device_bridge_state = None
 
     def get_auth_status(self) -> dict[str, Any]:
@@ -624,57 +699,8 @@ class PyiCloudService:
         if self._password_raw is None:
             raise PyiCloudFailedLoginException("No password set")
 
-        auth_headers = self._get_auth_headers()
-
-        response: Response = self.session.get(
-            f"{self._auth_endpoint}/authorize/signin",
-            params={
-                "frame_id": auth_headers["X-Apple-OAuth-State"],
-                "skVersion": "7",
-                "iframeid": auth_headers["X-Apple-OAuth-State"],
-                "client_id": auth_headers["X-Apple-Widget-Key"],
-                "response_type": auth_headers["X-Apple-OAuth-Response-Type"],
-                "redirect_uri": auth_headers["X-Apple-OAuth-Redirect-URI"],
-                "response_mode": auth_headers["X-Apple-OAuth-Response-Mode"],
-                "state": auth_headers["X-Apple-OAuth-State"],
-                "authVersion": "latest",
-            },
-        )
-        response.raise_for_status()
-
         srp_password: SrpPassword = SrpPassword(self._password_raw)
-        srp.rfc5054_enable()
-        srp.no_username_in_x()
-        try:
-            usr = srp.User(
-                self.account_name,
-                srp_password,
-                hash_alg=srp.SHA256,
-                ng_type=srp.NG_2048,
-            )
-            uname, A = usr.start_authentication()  # pylint: disable=invalid-name
-            data: dict[str, Any] = {
-                "a": b64_encode(A),
-                ACCOUNT_NAME: uname,
-                "protocols": [protocol.value for protocol in SrpProtocolType],
-            }
-
-            response = self.session.post(
-                f"{self._auth_endpoint}/signin/init",
-                json=data,
-                headers=self._get_auth_headers(),
-            )
-            response.raise_for_status()
-        except PyiCloudConnectionException:
-            # Not a credentials problem; let it through as itself.
-            raise
-        except (
-            PyiCloudAPIResponseException,
-            HTTPError,
-            PyiCloudPasswordException,
-        ) as error:
-            msg = "Failed to initiate srp authentication."
-            raise PyiCloudFailedLoginException(msg, error) from error
+        usr, uname, data, response = self._srp_begin(srp_password)
 
         body: dict[str, Any] = response.json()
         salt: bytes = base64.b64decode(body["salt"])
@@ -702,6 +728,68 @@ class PyiCloudService:
         if pause_2fa:
             data["pause2FA"] = True
 
+        return self._srp_complete(data, pause_2fa)
+
+    def _srp_begin(
+        self, srp_password: SrpPassword
+    ) -> tuple[Any, str, dict[str, Any], Response]:
+        """Open the SRP exchange and return the init payload and response."""
+        auth_headers = self._get_auth_headers()
+
+        response: Response = self.session.get(
+            f"{self._auth_endpoint}/authorize/signin",
+            params={
+                "frame_id": auth_headers["X-Apple-OAuth-State"],
+                "skVersion": "7",
+                "iframeid": auth_headers["X-Apple-OAuth-State"],
+                "client_id": auth_headers["X-Apple-Widget-Key"],
+                "response_type": auth_headers["X-Apple-OAuth-Response-Type"],
+                "redirect_uri": auth_headers["X-Apple-OAuth-Redirect-URI"],
+                "response_mode": auth_headers["X-Apple-OAuth-Response-Mode"],
+                "state": auth_headers["X-Apple-OAuth-State"],
+                "authVersion": "latest",
+            },
+        )
+        response.raise_for_status()
+
+        srp.rfc5054_enable()
+        srp.no_username_in_x()
+        try:
+            usr = srp.User(
+                self.account_name,
+                srp_password,
+                hash_alg=srp.SHA256,
+                ng_type=srp.NG_2048,
+            )
+            uname, a_public = usr.start_authentication()
+            data: dict[str, Any] = {
+                "a": b64_encode(a_public),
+                ACCOUNT_NAME: uname,
+                "protocols": [protocol.value for protocol in SrpProtocolType],
+            }
+
+            response = self.session.post(
+                f"{self._auth_endpoint}/signin/init",
+                json=data,
+                headers=self._get_auth_headers(),
+            )
+            response.raise_for_status()
+        except PyiCloudConnectionException:
+            # Not a credentials problem; let it through as itself.
+            raise
+        except (
+            PyiCloudAPIResponseException,
+            HTTPError,
+            PyiCloudPasswordException,
+        ) as error:
+            if _is_server_error(error):
+                raise
+            msg = "Failed to initiate srp authentication."
+            raise PyiCloudFailedLoginException(msg, error) from error
+        return usr, uname, data, response
+
+    def _srp_complete(self, data: dict[str, Any], pause_2fa: bool) -> bool:
+        """Post the SRP proof and handle 2FA, returning a paused-login result."""
         try:
             self.session.post(
                 f"{self._auth_endpoint}/signin/complete",
@@ -732,9 +820,16 @@ class PyiCloudService:
         except PyiCloudConnectionException:
             # Not a credentials problem; let it through as itself.
             raise
-        except PyiCloudAPIResponseException as error:
-            msg = "Invalid email/password combination."
-            raise PyiCloudFailedLoginException(msg) from error
+        except (PyiCloudAPIResponseException, HTTPError) as error:
+            if _is_server_error(error):
+                raise
+            response = getattr(error, "response", None)
+            code = getattr(error, "code", None)
+            if code is None and response is not None:
+                code = response.status_code
+            raise PyiCloudFailedLoginException(
+                "Invalid email/password combination.", code=code, response=response
+            ) from error
         return False
 
     def _login_with_paused_token(self) -> bool:
@@ -748,13 +843,19 @@ class PyiCloudService:
             self._authenticate_with_token(require_trust=False)
         except PyiCloudAccountLockedException:
             raise
-        except (PyiCloudAPIResponseException, PyiCloudFailedLoginException):
+        except PyiCloudAPIResponseException as error:
+            if _is_auth_server_error(error):
+                _raise_auth_server_error(error)
+            LOGGER.debug("Paused session-token login failed; falling back to MFA flow.")
+            return False
+        except PyiCloudFailedLoginException:
             LOGGER.debug("Paused session-token login failed; falling back to MFA flow.")
             return False
         return True
 
     def _authenticate_with_token(self, require_trust: bool = True) -> None:
         """Authenticate using session token."""
+        self._pcs_granted.clear()
         if not self.session.data.get("session_token"):
             raise PyiCloudFailedLoginException("No session token available")
 
@@ -796,6 +897,8 @@ class PyiCloudService:
             # Not a credentials problem; let it through as itself.
             raise
         except (PyiCloudAPIResponseException, HTTPError) as error:
+            if _is_auth_server_error(error):
+                _raise_auth_server_error(error)
             msg = "Invalid authentication token."
             raise PyiCloudFailedLoginException(msg, error) from error
 
@@ -817,6 +920,8 @@ class PyiCloudService:
             # Not a credentials problem; let it through as itself.
             raise
         except PyiCloudAPIResponseException as error:
+            if _is_auth_server_error(error):
+                _raise_auth_server_error(error)
             msg = "Invalid email/password combination."
             raise PyiCloudFailedLoginException(msg, error) from error
 
@@ -841,26 +946,14 @@ class PyiCloudService:
         self, overrides: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """Build Apple auth headers for IDMS, bridge, and verification requests."""
-        headers: dict[str, Any] = _AUTH_HEADERS_JSON.copy()
-        headers.update({
-            "Referer": self._idmsa_endpoint,
-            "X-Apple-OAuth-Redirect-URI": self._home_endpoint,
-            "X-Apple-OAuth-State": self._client_id,
-            "X-Apple-Frame-Id": self._client_id,
-        })
-
-        if self.session.data.get("scnt"):
-            headers["scnt"] = self.session.data["scnt"]
-
-        if self.session.data.get("session_id"):
-            headers["X-Apple-ID-Session-Id"] = self.session.data["session_id"]
-        if self.session.data.get("auth_attributes"):
-            headers["X-Apple-Auth-Attributes"] = self.session.data["auth_attributes"]
-
-        if overrides:
-            headers.update(overrides)
-
-        return headers
+        return build_auth_headers(
+            _AUTH_HEADERS_JSON,
+            self._idmsa_endpoint,
+            self._home_endpoint,
+            self._client_id,
+            self.session.data,
+            overrides,
+        )
 
     @property
     def session(self) -> PyiCloudSession:
@@ -975,12 +1068,19 @@ class PyiCloudService:
         self._clear_trusted_device_bridge_state()
         self._set_two_factor_delivery_state("unknown")
 
-        self._augment_webauthn_options(auth_options)
+        self._augment_auth_options_from_json(auth_options)
 
         return auth_options
 
-    def _augment_webauthn_options(self, auth_options: dict[str, Any]) -> None:
-        """Probe JSON endpoint for WebAuthn options if missing."""
+    def _augment_auth_options_from_json(self, auth_options: dict[str, Any]) -> None:
+        """Probe the JSON endpoint for options the HTML shell omitted.
+
+        The probe is skipped when complete WebAuthn options are already present,
+        since security-key challenges never use SMS delivery. Otherwise the JSON
+        response supplies the WebAuthn options and, when the HTML exposed no
+        usable trusted phone number (accounts without trusted devices), the SMS
+        options. Phone data from the HTML is never overwritten.
+        """
         fsa_challenge = auth_options.get("fsaChallenge")
         if (
             isinstance(fsa_challenge, dict)
@@ -1005,10 +1105,31 @@ class PyiCloudService:
         ):
             return
 
-        if isinstance(json_response, dict):
-            for webauthn_key in ("fsaChallenge", "keyNames"):
-                if webauthn_key in json_response:
-                    auth_options[webauthn_key] = json_response[webauthn_key]
+        if not isinstance(json_response, dict):
+            return
+
+        for webauthn_key in ("fsaChallenge", "keyNames"):
+            if webauthn_key in json_response:
+                auth_options[webauthn_key] = json_response[webauthn_key]
+
+        if self._best_trusted_phone_number(auth_options) is not None:
+            return
+
+        # The guard above confirms the HTML shell exposed no usable phone, so
+        # JSON phone data can fill the gap without displacing a working number.
+        for sms_key in (
+            "trustedPhoneNumber",
+            "trustedPhoneNumbers",
+            "phoneNumberVerification",
+        ):
+            sms_value = json_response.get(sms_key)
+            if sms_value is not None:
+                auth_options[sms_key] = sms_value
+
+        if auth_options.get("mode") is None:
+            json_mode = json_response.get("mode")
+            if json_mode is not None:
+                auth_options["mode"] = json_mode
 
     def _set_two_factor_delivery_state(
         self, method: str, notice: str | None = None
@@ -1115,22 +1236,36 @@ class PyiCloudService:
             f"{self._auth_endpoint}/verify/security/key", json=data, headers=headers
         )
 
-    def _phone_number_verification(self) -> PhoneNumberVerification:
-        """Return Apple's nested phone verification payload when present."""
-
-        phone_verification = self._auth_data.get("phoneNumberVerification")
-        return PhoneNumberVerification.from_mapping(phone_verification)
-
     def _trusted_phone_number(self) -> TrustedPhoneNumber | None:
         """Return the best available trusted phone number description."""
 
+        return self._best_trusted_phone_number(self._auth_data)
+
+    @staticmethod
+    def _best_trusted_phone_number(
+        auth_options: Mapping[str, Any],
+    ) -> TrustedPhoneNumber | None:
+        """Return the best trusted phone number described by auth options."""
+
         trusted_phone_number = TrustedPhoneNumber.from_mapping(
-            self._auth_data.get("trustedPhoneNumber")
+            auth_options.get("trustedPhoneNumber")
         )
         if trusted_phone_number is not None:
             return trusted_phone_number
 
-        return self._phone_number_verification().best_trusted_phone_number()
+        verification_number = PhoneNumberVerification.from_mapping(
+            auth_options.get("phoneNumberVerification")
+        ).best_trusted_phone_number()
+        if verification_number is not None:
+            return verification_number
+
+        trusted_phone_numbers = auth_options.get("trustedPhoneNumbers")
+        if isinstance(trusted_phone_numbers, list):
+            for entry in trusted_phone_numbers:
+                phone_number = TrustedPhoneNumber.from_mapping(entry)
+                if phone_number is not None:
+                    return phone_number
+        return None
 
     def _two_factor_mode(self) -> str | None:
         """Return the current 2FA delivery mode reported by Apple."""
@@ -1161,6 +1296,7 @@ class PyiCloudService:
         self._clear_trusted_device_bridge_state()
 
         if self._supports_trusted_device_bridge():
+            self._two_factor_code_requested = True
             try:
                 self._trusted_device_bridge_state = self._trusted_device_bridge.start(
                     session=self.session,
@@ -1173,9 +1309,9 @@ class PyiCloudService:
                     ),
                 )
                 self._set_two_factor_delivery_state("trusted_device")
-                self._two_factor_code_requested = True
                 return True
             except PyiCloudTrustedDevicePromptException:
+                self._two_factor_code_requested = False
                 LOGGER.debug(
                     "Trusted-device bridge bootstrap failed; falling back to "
                     "SMS when available.",
@@ -1185,6 +1321,9 @@ class PyiCloudService:
                     return self._request_sms_2fa_code(
                         notice="Trusted-device prompt failed; falling back to SMS."
                     )
+                raise
+            except BaseException:
+                self._two_factor_code_requested = False
                 raise
 
         if self._can_request_sms_2fa_code():
@@ -1308,11 +1447,16 @@ class PyiCloudService:
         )
 
     def _request_pcs_for_service(self, app_name: str) -> None:
-        """Request PCS access for a specific service."""
+        """Reuse successful PCS queries for a service for up to six hours."""
+        granted_at = self._pcs_granted.get(app_name)
+        if granted_at is not None and time.monotonic() - granted_at < PCS_GRANT_TTL:
+            return
+        self._pcs_granted.pop(app_name, None)
         _check_pcs_resp: dict[str, Any] = self._check_pcs_consent()
 
         if not _check_pcs_resp.get("isICDRSDisabled", False):
             LOGGER.debug("Skipping PCS request because Apple reports ICDRS is enabled")
+            self._pcs_granted[app_name] = time.monotonic()
             return
 
         if not _check_pcs_resp.get("isDeviceConsentedForPCS", True):
@@ -1343,6 +1487,7 @@ class PyiCloudService:
 
             if resp["status"] == "success":
                 LOGGER.debug("PCS access was granted")
+                self._pcs_granted[app_name] = time.monotonic()
                 return
 
             if resp["message"] in (
@@ -1359,44 +1504,114 @@ class PyiCloudService:
         raise PyiCloudPCSTimeoutException(PCS_ACCESS_ERROR)
 
     def validate_2fa_code(self, code: str) -> bool:
-        """Verifies a verification code received via Apple's 2FA system (HSA2)."""
-        self._two_factor_code_requested = False
+        """Verifies a verification code received via Apple's 2FA system (HSA2).
+
+        A bridge challenge is single-use: a rejected code, a consumed
+        challenge, or an ambiguous transport failure retires it and raises
+        ``PyiCloudTrustedDeviceChallengeRequiredException`` so callers request
+        a fresh code instead of falling back to the legacy verifier.
+        """
         bridge_state = self._trusted_device_bridge_state
+        bridge_active = (
+            bridge_state is not None
+            and not bridge_state.uses_legacy_trusted_device_verifier
+        )
+        if not bridge_active:
+            # SMS and deliberately selected legacy routes do not keep a
+            # reusable bridge challenge.
+            self._two_factor_code_requested = False
         try:
             if self.two_factor_delivery_method == "sms":
                 self._validate_sms_code(code)
-            elif (
-                bridge_state is not None
-                and not bridge_state.uses_legacy_trusted_device_verifier
-            ):
-                if not self._trusted_device_bridge.validate_code(
-                    session=self.session,
-                    auth_endpoint=self._auth_endpoint,
-                    headers=self._get_auth_headers({"Accept": CONTENT_TYPE_JSON}),
-                    bridge_state=bridge_state,
-                    code=code,
-                ):
-                    LOGGER.error("Code verification failed.")
-                    return False
+            elif bridge_active:
+                assert bridge_state is not None
+                self._validate_bridge_code(code, bridge_state)
             else:
                 self._validate_trusted_device_code(code)
-        except PyiCloudTrustedDeviceVerificationException:
+        except KeyboardInterrupt:
+            # The interrupt may have landed after Apple accepted the step-2
+            # POST, so the captured challenge is not safe to replay.
+            self._discard_bridge_challenge(bridge_state)
             raise
-        except PyiCloudConnectionException:
-            # Never seen by Apple, so it says nothing about the code.
+        except (
+            PyiCloudTrustedDeviceVerificationException,
+            PyiCloudConnectionException,
+        ):
+            # A legacy-routed bridge POST can fail at transport while its
+            # websocket is still open; retire the challenge instead of
+            # leaking it. Bridge-path exits above already cleared the state.
+            self._clear_trusted_device_bridge_state()
             raise
         except (PyiCloudAPIResponseException, PyiCloud2FARequiredException):
-            # Wrong verification code
+            # A legacy-routed bridge challenge is spent once the verifier
+            # rejects the code; close it instead of leaking the socket.
+            self._discard_bridge_challenge(bridge_state)
             LOGGER.error("Code verification failed.")
             return False
-        finally:
-            if bridge_state is not None:
-                self._clear_trusted_device_bridge_state()
+        except Exception:
+            # Unexpected failures (e.g. a malformed push frame decoding to a
+            # ValueError) can escape after Apple accepted the step-2 POST.
+            # Retire the challenge instead of leaking the websocket or let
+            # request_2fa_code() skip the replacement it would report.
+            self._discard_bridge_challenge(bridge_state)
+            raise
 
+        if bridge_state is not None:
+            self._clear_trusted_device_bridge_state()
+        self._two_factor_code_requested = False
         LOGGER.debug("Code verification successful.")
 
         self.trust_session()
         return not self.requires_2sa
+
+    def _validate_bridge_code(
+        self, code: str, bridge_state: TrustedDeviceBridgeState
+    ) -> None:
+        """Verify a code against one single-use bridge challenge."""
+
+        try:
+            verified = self._trusted_device_bridge.validate_code(
+                session=self.session,
+                auth_endpoint=self._auth_endpoint,
+                headers=self._get_auth_headers({"Accept": CONTENT_TYPE_JSON}),
+                bridge_state=bridge_state,
+                code=code,
+            )
+        except (
+            PyiCloudAPIResponseException,
+            PyiCloud2FARequiredException,
+        ) as error:
+            # The challenge cannot be reused: it was consumed, the rejected
+            # code advanced the protocol, or a transport failure leaves it
+            # ambiguous whether Apple accepted the step-2 POST. request_raw()
+            # also raises a plain API exception for non-connection transport
+            # faults, and answering False would let the next retry fall back
+            # to the legacy verifier. Retire the challenge and ask the caller
+            # for a fresh code instead of replaying it. Preserving retries for
+            # proven pre-transmission failures is tracked in issue #557.
+            self._clear_trusted_device_bridge_state()
+            raise PyiCloudTrustedDeviceChallengeRequiredException(
+                f"{error}; request a new verification code"
+            ) from error
+        if not verified:
+            # The rejected code consumed the challenge: the bridge has
+            # advanced past step 2 and cannot verify another code.
+            self._clear_trusted_device_bridge_state()
+            raise PyiCloudTrustedDeviceChallengeRequiredException(
+                "Code verification failed; request a new verification code"
+            )
+
+    def _discard_bridge_challenge(
+        self, bridge_state: TrustedDeviceBridgeState | None
+    ) -> None:
+        """Close the captured bridge challenge when one is still held."""
+
+        if bridge_state is None:
+            return
+        if self._trusted_device_bridge_state is bridge_state:
+            self._clear_trusted_device_bridge_state()
+        else:
+            self._trusted_device_bridge.close(bridge_state)
 
     def _validate_trusted_device_code(self, code: str) -> None:
         """Verifies a verification code received via Apple's legacy device endpoint."""
@@ -1424,31 +1639,13 @@ class PyiCloudService:
     def _is_accepted_security_code_conflict(response: Response | None) -> bool:
         """Return whether a 409 verify response reports the code as valid."""
 
-        if (
-            response is None
-            or response.status_code != AppleAuthError.TWO_FACTOR_REQUIRED
-        ):
-            return False
-        try:
-            body = response.json()
-        except ValueError:
-            return False
-        if not isinstance(body, dict):
-            return False
-        security_code = body.get("securityCode")
-        return isinstance(security_code, dict) and security_code.get("valid") is True
+        return accepted_security_code_conflict(response)
 
     @staticmethod
     def _is_accepted_security_code_repair(response: Response | None) -> bool:
         """Return whether a 412 verify response opened a repair session."""
 
-        # Observed: Apple answers a correct code with 412 and a repair session
-        # when the account has pending repair steps (e.g. updated terms).
-        return (
-            response is not None
-            and response.status_code == AppleAuthError.REPAIR_REQUIRED
-            and bool(response.headers.get("X-Apple-Repair-Session-Token"))
-        )
+        return accepted_security_code_repair(response)
 
     def _validate_sms_code(self, code: str) -> None:
         """Verifies a verification code received via Apple's SMS system."""
@@ -1503,7 +1700,12 @@ class PyiCloudService:
         except PyiCloudConnectionException:
             # Apple never answered, so the session was not refused.
             raise
-        except (PyiCloudAPIResponseException, PyiCloud2FARequiredException):
+        except PyiCloudAPIResponseException as error:
+            if _is_auth_server_error(error):
+                _raise_auth_server_error(error)
+            LOGGER.error("Session trust failed.")
+            return False
+        except PyiCloud2FARequiredException:
             LOGGER.error("Session trust failed.")
             return False
 
@@ -1596,6 +1798,32 @@ class PyiCloudService:
                     "Find My iPhone service not available"
                 ) from error
         return self._devices
+
+    def stop_monitoring(self) -> None:
+        """Stop the Find My background monitor, if the manager exists.
+
+        This never builds the manager or makes a request, so it is safe during
+        cleanup of a rejected session. Repeated calls are harmless.
+        """
+        if self._devices is None:
+            return
+
+        self._devices.monitor.stop()
+
+    def start_monitoring(self) -> None:
+        """Start the Find My background monitor."""
+        if self._devices is None:
+            return
+
+        self._devices.monitor.start()
+
+    def is_monitoring(self) -> bool:
+        """Check if the Find My background monitor is currently running."""
+
+        if self._devices is None:
+            return False
+
+        return self._devices.monitor.is_running()
 
     @property
     def hidemyemail(self) -> HideMyEmailService:

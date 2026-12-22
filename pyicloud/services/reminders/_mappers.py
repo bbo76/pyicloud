@@ -10,6 +10,7 @@ from typing import Any, cast
 from pyicloud.common.cloudkit import CKRecord
 
 from ._protocol import (
+    CRDTDecodeError,
     _as_raw_id,
     _decode_attachment_url,
     _decode_cloudkit_text_value,
@@ -17,9 +18,11 @@ from ._protocol import (
     _decode_due_date_delta_alerts,
     _decode_nsdatecomponents,
     _decode_urgent_presentation_alarms,
+    _recover_crdt_display_text,
     _ref_name,
     _structure_has_visible_text,
 )
+from ._recurrence import decode_days_of_week, decode_int_selector
 from .exceptions import RemindersApiError
 from .models import (
     Alarm,
@@ -28,15 +31,19 @@ from .models import (
     ImageAttachment,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
     RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
+    VehicleTrigger,
 )
 
 Attachment = URLAttachment | ImageAttachment
+
+_UNKNOWN_RECORD_ID = "<unknown>"
 
 
 class RemindersRecordMapper:
@@ -46,9 +53,18 @@ class RemindersRecordMapper:
         self,
         get_raw: Callable[[], Any],
         logger: logging.Logger,
+        *,
+        scope: str = "private",
+        zone_name: str = "Reminders",
+        zone_owner: str | None = None,
     ) -> None:
         self._get_raw = get_raw
         self._logger = logger
+        self._route: dict[str, Any] = {
+            "scope": scope,
+            "zone_name": zone_name,
+            "zone_owner": zone_owner,
+        }
         self._warned_trigger_types: set[str] = set()
 
     @staticmethod
@@ -79,7 +95,7 @@ class RemindersRecordMapper:
 
         return reminder_ids
 
-    def _reminder_ids_for_list_record(self, rec: CKRecord) -> list[str]:
+    def reminder_ids_for_list_record(self, rec: CKRecord) -> list[str]:
         """Load reminder membership from inline or asset-backed list fields."""
         fields = rec.fields
         reminder_ids_raw = fields.get_value("ReminderIDs")
@@ -142,15 +158,15 @@ class RemindersRecordMapper:
         fields = rec.fields
         title = fields.get_value("Name")
         color = fields.get_value("Color")
-        reminder_ids = self._reminder_ids_for_list_record(rec)
-        raw_count = fields.get_value("Count")
-        count = int(raw_count) if raw_count is not None else 0
-        if count == 0 and reminder_ids:
-            # Live list records can carry complete reminder membership while the
-            # Count field stays at zero. Prefer the membership size in that case.
-            count = len(reminder_ids)
+        reminder_ids = self.reminder_ids_for_list_record(rec)
+        # The server-maintained Count field is unreliable: records from some
+        # endpoints omit it, and the Lists query can carry a stale value
+        # that matches neither live membership nor the incomplete count.
+        # Membership size is the only count derivable from the list record.
+        count = len(reminder_ids)
 
         return RemindersList(
+            **self._route,
             id=rec.recordName,
             title=str(title) if title else "Untitled",
             color=str(color) if color else None,
@@ -163,7 +179,38 @@ class RemindersRecordMapper:
             record_change_tag=rec.recordChangeTag,
         )
 
-    def record_to_reminder(self, rec: CKRecord) -> Reminder:  # noqa: S3776
+    def _read_reminder_text(
+        self,
+        document: str | bytes,
+        field_name: str,
+        record_name: str,
+        undecodable_fields: list[str],
+    ) -> str:
+        """Read text for display and flag documents that cannot be edited."""
+        try:
+            return _decode_crdt_document(document)
+        except Exception as exc:
+            undecodable_fields.append(field_name)
+            recovered = (
+                _recover_crdt_display_text(document)
+                if isinstance(exc, CRDTDecodeError)
+                else None
+            )
+            if recovered is not None:
+                self._logger.debug(
+                    "Recovered display text from %s on %s with unreadable attributes",
+                    field_name,
+                    record_name,
+                )
+                return recovered
+            self._logger.warning(
+                "%s decode failed for %s: %s", field_name, record_name, exc
+            )
+            return ""
+
+    def record_to_reminder(  # noqa: S3776
+        self, rec: CKRecord, *, download_assets: bool = True
+    ) -> Reminder:
         """Map a CloudKit reminder record to a ``Reminder`` domain model."""
         fields = rec.fields
         created = fields.get_value("CreationDate")
@@ -176,39 +223,21 @@ class RemindersRecordMapper:
 
         undecodable_text_fields: list[str] = []
         title_doc = fields.get_value("TitleDocument")
-        title = "Untitled"
-        if title_doc:
-            try:
-                title = self._coerce_text(
-                    _decode_crdt_document(title_doc),
-                    field_name="TitleDocument",
-                    record_name=rec.recordName,
-                )
-            except Exception as exc:
-                self._logger.warning(
-                    "TitleDocument decode failed for %s: %s",
-                    rec.recordName,
-                    exc,
-                )
-                title = ""
-                undecodable_text_fields.append("TitleDocument")
-
         notes_doc = fields.get_value("NotesDocument")
-        desc = ""
-        if notes_doc:
-            try:
-                desc = self._coerce_text(
-                    _decode_crdt_document(notes_doc),
-                    field_name="NotesDocument",
-                    record_name=rec.recordName,
-                )
-            except Exception as exc:
-                self._logger.warning(
-                    "NotesDocument decode failed for %s: %s",
-                    rec.recordName,
-                    exc,
-                )
-                undecodable_text_fields.append("NotesDocument")
+        title = (
+            self._read_reminder_text(
+                title_doc, "TitleDocument", rec.recordName, undecodable_text_fields
+            )
+            if title_doc
+            else "Untitled"
+        )
+        desc = (
+            self._read_reminder_text(
+                notes_doc, "NotesDocument", rec.recordName, undecodable_text_fields
+            )
+            if notes_doc
+            else ""
+        )
 
         # The baseline update() compares against has to reflect the text the
         # server actually holds. _decode_crdt_document reads the cached
@@ -235,6 +264,7 @@ class RemindersRecordMapper:
         )
 
         return Reminder(
+            **self._route,
             id=rec.recordName,
             list_id=_ref_name(fields, "List"),
             title=title,
@@ -267,7 +297,9 @@ class RemindersRecordMapper:
             ],
             parent_reminder_id=_ref_name(fields, "ParentReminder") or None,
             early_reminders=early_alerts,
-            urgent=self._urgent_from_fields(fields, rec.recordName),
+            urgent=self._urgent_from_fields(
+                fields, rec.recordName, download=download_assets
+            ),
             early_reminder_account_id=early_payload.get("accountIdentifier") or None,
             created=created,
             modified=modified,
@@ -278,6 +310,7 @@ class RemindersRecordMapper:
         """Map a CloudKit alarm record to an ``Alarm`` domain model."""
         fields = rec.fields
         return Alarm(
+            **self._route,
             id=rec.recordName,
             alarm_uid=fields.get_value("AlarmUID") or "",
             reminder_id=_ref_name(fields, "Reminder"),
@@ -287,7 +320,7 @@ class RemindersRecordMapper:
 
     def record_to_alarm_trigger(
         self, rec: CKRecord
-    ) -> LocationTrigger | DateTrigger | None:
+    ) -> LocationTrigger | DateTrigger | VehicleTrigger | None:
         """Map a CloudKit alarm trigger record to a typed trigger model."""
         fields = rec.fields
         trigger_type = fields.get_value("Type") or ""
@@ -306,6 +339,7 @@ class RemindersRecordMapper:
                 proximity = Proximity.ARRIVING
 
             return LocationTrigger(
+                **self._route,
                 id=rec.recordName,
                 alarm_id=alarm_id,
                 title=fields.get_value("Title") or "",
@@ -320,11 +354,21 @@ class RemindersRecordMapper:
 
         if trigger_type == "Date":
             return DateTrigger(
+                **self._route,
                 id=rec.recordName,
                 alarm_id=alarm_id,
                 date_components=_decode_nsdatecomponents(
                     fields.get_value("DateComponentsData")
                 ),
+                record_change_tag=rec.recordChangeTag,
+            )
+
+        if trigger_type == "Vehicle":
+            return VehicleTrigger(
+                **self._route,
+                id=rec.recordName,
+                alarm_id=alarm_id,
+                event=fields.get_value("Event"),
                 record_change_tag=rec.recordChangeTag,
             )
 
@@ -347,6 +391,7 @@ class RemindersRecordMapper:
 
         if att_type == "URL":
             return URLAttachment(
+                **self._route,
                 id=rec.recordName,
                 reminder_id=reminder_id,
                 url=_decode_attachment_url(fields.get_value("URL") or ""),
@@ -361,6 +406,7 @@ class RemindersRecordMapper:
                 download_url = file_asset.downloadURL or ""
 
             return ImageAttachment(
+                **self._route,
                 id=rec.recordName,
                 reminder_id=reminder_id,
                 file_asset_url=download_url,
@@ -383,6 +429,7 @@ class RemindersRecordMapper:
         """Map a CloudKit hashtag record to a ``Hashtag`` domain model."""
         fields = rec.fields
         return Hashtag(
+            **self._route,
             id=rec.recordName,
             name=self._coerce_text(
                 fields.get_value("Name"),
@@ -395,7 +442,7 @@ class RemindersRecordMapper:
         )
 
     def _urgent_from_fields(
-        self, fields: Any, record_name: str
+        self, fields: Any, record_name: str, *, download: bool = True
     ) -> UrgentPresentationAlarms | None:
         """Decode a reminder's Urgent presentation-alarm fields, if present.
 
@@ -416,6 +463,8 @@ class RemindersRecordMapper:
 
         asset_bytes = getattr(asset, "downloadedData", None)
         if asset_bytes is None:
+            if not download:
+                return urgent
             download_url = getattr(asset, "downloadURL", None)
             if not download_url:
                 self._logger.warning(
@@ -452,11 +501,13 @@ class RemindersRecordMapper:
     def record_to_recurrence_rule(self, rec: CKRecord) -> RecurrenceRule:
         """Map a CloudKit recurrence rule record to a ``RecurrenceRule``.
 
-        ``Frequency`` is zero-based on the wire (0 daily ... 3 yearly), which
+        ``Frequency`` is zero-based on the wire (0 daily ... 4 hourly), which
         is what ``RecurrenceFrequency`` encodes, so the value is read as-is.
         """
         fields = rec.fields
         freq_raw = fields.get_value("Frequency")
+        reminder_id = _ref_name(fields, "Reminder")
+        freq_invalid = False
         if freq_raw is None:
             freq = RecurrenceFrequency.DAILY
         else:
@@ -464,17 +515,57 @@ class RemindersRecordMapper:
                 freq = RecurrenceFrequency(int(freq_raw))
             except ValueError:
                 self._logger.warning(
-                    "Unknown Recurrence frequency %r on %s; defaulting to daily",
+                    "Unknown Recurrence frequency %r on %s for reminder %s; "
+                    "defaulting to daily",
                     freq_raw,
                     rec.recordName,
+                    reminder_id or _UNKNOWN_RECORD_ID,
                 )
                 freq = RecurrenceFrequency.DAILY
+                freq_invalid = True
+
+        raw_days_of_week = fields.get_value("DaysOfTheWeek")
+        days_of_week: list[RecurrenceDayOfWeek] = []
+        try:
+            days_of_week = decode_days_of_week(raw_days_of_week)
+        except ValueError as exc:
+            self._logger.warning(
+                "Undecodable DaysOfTheWeek %r on %s for reminder %s: %s",
+                raw_days_of_week,
+                rec.recordName,
+                reminder_id or _UNKNOWN_RECORD_ID,
+                exc,
+            )
+
+        def int_selector(field_name: str) -> list[int]:
+            raw_value = fields.get_value(field_name)
+            try:
+                return decode_int_selector(raw_value)
+            except ValueError as exc:
+                self._logger.warning(
+                    "Undecodable %s %r on %s for reminder %s: %s",
+                    field_name,
+                    raw_value,
+                    rec.recordName,
+                    reminder_id or _UNKNOWN_RECORD_ID,
+                    exc,
+                )
+                return []
+
         return RecurrenceRule(
+            **self._route,
             id=rec.recordName,
-            reminder_id=_ref_name(fields, "Reminder"),
+            reminder_id=reminder_id,
             frequency=freq,
+            frequency_invalid=freq_invalid,
             interval=fields.get_value("Interval") or 1,
             occurrence_count=fields.get_value("OccurrenceCount") or 0,
             first_day_of_week=fields.get_value("FirstDayOfTheWeek") or 0,
+            days_of_the_week=days_of_week,
+            days_of_the_month=int_selector("DaysOfTheMonth"),
+            months_of_the_year=int_selector("MonthsOfTheYear"),
+            weeks_of_the_year=int_selector("WeeksOfTheYear"),
+            days_of_the_year=int_selector("DaysOfTheYear"),
+            set_positions=int_selector("SetPositions"),
             record_change_tag=rec.recordChangeTag,
         )

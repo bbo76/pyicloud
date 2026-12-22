@@ -6,7 +6,8 @@ PyiCloud: a Python library + CLI for interacting with Apple iCloud web services.
 
 - `pyicloud/` — library. Entry point `pyicloud.base.PyiCloudService` (`pyicloud/__init__.py`).
 - `pyicloud/cli/` — CLI app (click/typer/rich, an optional `[cli]` extra). `icloud` console script → `pyicloud.cmdline:main` → `pyicloud.cli.app:main`.
-- `pyicloud/services/` — per-service modules (drive, photos, findmyiphone, notes, reminders, invites, ...). Notes and reminders have heavier sub-packages (`models/`, `protobuf/`, `rendering/`, `_writes.py`, `_reads.py`, `_protocol.py`).
+- `pyicloud/mcp/` — optional `[mcp]` local stdio extension; `icloud-mcp` starts in `pyicloud.mcp.cmdline:main`. `[all]` combines user-facing CLI and MCP dependencies, not development tools. Keep optional SDK imports out of core imports and offline entry-point options.
+- `pyicloud/services/` — per-service modules (drive, photos, find_my, notes, reminders, invites, ...). Notes and reminders have heavier sub-packages (`models/`, `protobuf/`, `rendering/`, `_writes.py`, `_reads.py`, `_protocol.py`).
 - `tests/` — pytest suite mirroring package layout; `tests/const/` holds HTTP-response fixtures.
 - `scripts/` — dev/tooling helpers (see below).
 - `docs/` — user documentation: `docs/guides/` (cross-cutting how-tos), `docs/services/` (one page per service), and `docs/research/` (maintainer design notes). Built as an MkDocs site and published to Read the Docs (see Documentation below).
@@ -22,7 +23,7 @@ PyiCloud: a Python library + CLI for interacting with Apple iCloud web services.
 - Types: `mypy .` (strict mode, `[tool.mypy]`).
 - Pylint: `pylint` (config in `[tool.pylint.*]`).
 - Pre-commit hooks are managed by **`prek`** (a pre-commit drop-in), not `pre-commit`. Hooks & config: `.pre-commit-config.yaml`; install with `prek install`. Runs: ruff, cspell, yamllint, prettier, mypy, pylint. A manual `pytest` hook additionally gates coverage at `--cov-fail-under=90`.
-- Every source file must keep coverage above 90% (per-file requirement); the CI workflow and the manual `pytest` hook enforce the aggregate `--cov-fail-under=90`. PRs must not introduce new SonarQube issues (the SonarQube workflow waits for the quality gate configured in SonarQube Cloud).
+- Every measured source file must keep combined line-and-branch coverage strictly above 90%; `scripts/check/file_coverage.py` enforces exact counts from coverage XML in CI and the manual `pytest` hook. The aggregate `--cov-fail-under=90` gate remains in place. Existing generated-code omissions are unchanged. PRs must not introduce new SonarQube issues (the SonarQube workflow waits for the quality gate configured in SonarQube Cloud).
 - Tests: `pytest` (config in `[tool.pytest.ini_options]`). Run a single file with `pytest tests/services/test_drive.py` or single test with `pytest tests/test_base.py::test_name -k`.
 
 ## Test gotchas (important)
@@ -35,11 +36,12 @@ PyiCloud: a Python library + CLI for interacting with Apple iCloud web services.
 
 ## Generated protobuf
 
-- `pyicloud/services/notes/protobuf/` and `pyicloud/services/reminders/protobuf/` contain committed, generated `*_pb2.py` files from `.proto` sources (regenerated with `grpcio-tools`, in the dev dependency group). **Do not hand-edit `*_pb2.py`**; edit the `.proto` (and `typedef.json`) instead. Package dir naming intentionally deviates (see `buf.yaml` lint `ignore_only`).
+- `pyicloud/services/notes/protobuf/` and `pyicloud/services/reminders/protobuf/` contain committed, generated `*_pb2.py` files from `.proto` sources (regenerated with `grpcio-tools` (in `requirements_dev.txt`)). **Do not hand-edit `*_pb2.py`**; edit the `.proto` (and `typedef.json`) instead. Package dir naming intentionally deviates (see `buf.yaml` lint `ignore_only`).
 
-## Dependency sync quirk
+## Dependency declaration
 
-- Dev dependencies live in `requirements_dev.txt` and (with runtime/cli ones) get **synced into the prek `additional_dependencies` blocks** in `.pre-commit-config.yaml` by `scripts/sync_prek_deps.py`. If you add/change a dependency, run `python3 scripts/sync_prek_deps.py requirements_all.txt`; the prek hook `check-prek-deps` enforces that the two are in sync.
+- Each dependency is hand-declared in exactly one place: runtime in `requirements.txt`, dev tools/tests in `requirements_dev.txt`, CLI extra in `requirements_cli.txt`, MCP extra in `requirements_mcp.txt`. `pyproject.toml` links them dynamically (`[tool.setuptools.dynamic]`), so the `dev` extra is those three files plus the runtime dependencies. `requirements_all.txt` aggregates all four for install scripts/CI, and `requirements_min.txt` pins the runtime lower bounds for the minimum-install checks.
+- The local Python prek hooks (mypy/pylint/pytest) carry only `uv` as an `additional_dependency` and run `uv run --active --with "{config_dir}[dev]" <tool> ...`, so prek's isolated envs resolve from the same files. There is no generated copy to sync. Keep the ruff/yamllint hook-repo `rev`s in step with the `ruff`/`yamllint` pins in `requirements_dev.txt`.
 
 ## Documentation
 

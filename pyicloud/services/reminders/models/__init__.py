@@ -10,6 +10,7 @@ from .domain import (
     ImageAttachment,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -17,6 +18,7 @@ from .domain import (
     RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
+    VehicleTrigger,
 )
 from .results import AlarmWithTrigger, ListRemindersResult
 
@@ -32,6 +34,7 @@ __all__ = [
     "ListRemindersResult",
     "LocationTrigger",
     "Proximity",
+    "RecurrenceDayOfWeek",
     "RecurrenceFrequency",
     "RecurrenceRule",
     "Reminder",
@@ -39,4 +42,5 @@ __all__ = [
     "RemindersList",
     "URLAttachment",
     "UrgentPresentationAlarms",
+    "VehicleTrigger",
 ]

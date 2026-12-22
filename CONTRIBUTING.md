@@ -11,6 +11,9 @@ mindful of Apple's Terms of Service.
 
 ## Getting started
 
+Read the [compatibility contract](docs/guides/compatibility.md) before changing
+public imports, parameter order, defaults, serialized fields or persisted formats.
+
 1. Fork the repository and clone it locally.
 2. Create a branch for your change (`git checkout -b feature/your-branch`).
 3. Set up a development environment (see below).
@@ -32,6 +35,13 @@ dev, and CLI work via `requirements_all.txt`. Activate the environment with
 `.venv/bin/...`.
 
 ## Code style & checks
+
+The test workflow gates standard CPython 3.10 through 3.15. Python 3.15 also
+checks clean runtime-only and CLI wheel installations outside the source tree.
+Free-threaded Python is not part of this support claim. Coverage is uploaded
+only from 3.14: the [Sonar Python analyzer](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/languages/python/)
+currently documents support through 3.14, so the analyzer settings intentionally
+stop there even though runtime tests include 3.15.
 
 The project uses **Ruff** as its sole formatter and linter (line length 88,
 `preview=true`), plus **mypy** (strict), **pylint**, **cspell**, **yamllint**,
@@ -101,11 +111,22 @@ Run coverage to review what your change exercises:
 pytest --cov=pyicloud --cov-branch --cov-report=term-missing
 ```
 
-Inspect the per-file table before claiming compliance; the aggregate percentage
-does not tell you which files are under-covered. The project requires every
-source file to stay above 90% coverage, but the CI workflow and the manual
-`pytest` prek hook enforce an aggregate `--cov-fail-under=90` threshold. Coverage
-is also reported to SonarQube Cloud. Pull requests must not introduce new
+Every measured source file must have **strictly above 90% combined line-and-branch
+coverage**, and aggregate coverage must remain **at least 90%**. Existing generated
+protobuf omissions are unchanged. Empty modules have no executable opportunities;
+an empty measured inventory is an error. Exact counts, not rounded display values,
+decide the per-file gate. CI and the manual `pytest` hook enforce both requirements:
+
+```sh
+python scripts/check/tests.py
+prek run --hook-stage manual pytest --all-files
+python scripts/check/file_coverage.py coverage.xml  # inspect a completed report
+```
+
+Failures name offending files and show covered/possible line-plus-branch counts.
+Historical [#394](https://github.com/timlaing/pyicloud/issues/394) is policy context,
+not evidence of a current low-coverage defect. Coverage is also reported to
+SonarQube Cloud. Pull requests must not introduce new
 SonarQube issues; the SonarQube workflow waits for the quality gate configured
 in SonarQube Cloud. The filesystem guard allows coverage's own metadata
 resolution, package-source reads, and write-only `coverage.xml` output, so these
@@ -140,18 +161,28 @@ not appear.
 
 ## Adding or changing dependencies
 
-Dependencies are spread across `requirements.txt` (runtime),
-`requirements_dev.txt` (dev), and `requirements_cli.txt` (CLI extra), and are
-aggregated in `requirements_all.txt`.
+Each dependency is declared in exactly one place: `requirements.txt`
+(runtime), `requirements_dev.txt` (dev tools and tests),
+`requirements_cli.txt` (CLI extra), and `requirements_mcp.txt` (MCP extra).
+`pyproject.toml` links these files dynamically, so the `dev` extra always
+resolves to them, and `requirements_all.txt` aggregates all four for the
+install scripts and CI.
 
-If you add or change a dependency, also sync the prek `additional_dependencies`
-blocks in `.pre-commit-config.yaml`:
+There is no second copy to keep in sync: the local Python prek hooks
+(mypy/pylint/pytest) carry only `uv` and run
+`uv run --active --with "{config_dir}[dev]" <tool> ...`, resolving their
+environment from the same files (uv's `[tool.uv] cache-keys` in
+`pyproject.toml` list every file that feeds the project metadata, so a
+requirements-only edit is never served stale cached metadata). Just edit
+the requirements file; Dependabot maintains the pins.
 
-```sh
-python3 scripts/sync_prek_deps.py requirements_all.txt
-```
-
-The `check-prek-deps` hook enforces that the two stay in sync.
+One exception: a runtime lower bound changed in `requirements.txt` must
+also be updated in `requirements_min.txt`, whose exact `==` pins must match
+the declared lower bounds (`scripts/check/minimum.py` enforces this, and
+the minimum-install CI job installs from it). The other exception is the
+ruff/yamllint hook-repo `rev`s in `.pre-commit-config.yaml`, which must be
+kept in step with the `ruff`/`yamllint` pins in `requirements_dev.txt` by
+design.
 
 ## Generated protobuf
 
@@ -161,7 +192,7 @@ The `check-prek-deps` hook enforces that the two stay in sync.
 
 - **Do not hand-edit `*_pb2.py` files.** Edit the `.proto` (and
   `typedef.json`/`typedef.py` where present) and regenerate with
-  `grpcio-tools` (in the dev dependency group).
+  `grpcio-tools` (in `requirements_dev.txt`).
 
 ## Versioning
 

@@ -63,6 +63,31 @@ from pyicloud.services.mail._moves import (
     MoveRequest,
     MoveResponse,
 )
+from pyicloud.services.mail._pagination import (
+    _HEADER_PROPERTIES,
+    _RESULT_LIMIT_EXCEEDED,
+    _UID_VALIDITY_REQUIRED,
+    MAX_RESULTS,
+    _check_thread_page,
+    _filtered_thread_query,
+    _folder_predicate,
+    _limit,
+    _search_fields,
+    _uid_page,
+    _uid_query,
+    _validate_scan,
+)
+
+# Explicit re-exports preserve the original module's typing/helper surface.
+# pylint: disable=useless-import-alias
+from pyicloud.services.mail._pagination import (
+    SearchField as SearchField,  # pylint: disable=useless-import-alias
+)
+from pyicloud.services.mail._pagination import (  # pylint: disable=useless-import-alias
+    _unique_uid_records as _unique_uid_records,
+)
+
+# pylint: enable=useless-import-alias
 from pyicloud.services.mail._send_models import DraftSendRequest, DraftSendResponse
 from pyicloud.services.mail._senders import SenderPreferences, sender_identities
 from pyicloud.services.mail._write_models import known_rejection
@@ -105,7 +130,6 @@ from pyicloud.services.mail.models import (
     MailThreadFilterPage,
     MailThreadFilterRequest,
     MailThreadPage,
-    MailThreadQuery,
     MessageResponse,
     PreviewResponse,
     SearchResponse,
@@ -115,40 +139,14 @@ from pyicloud.services.mail.models import (
 from pyicloud.session import PyiCloudSession
 
 DEFAULT_TIMEOUT = (10.0, 60.0)
-MAX_RESULTS = 1000
 MAX_SEARCH_FOLDERS = 20
-_RESULT_LIMIT_EXCEEDED = "Mail exceeded the requested result limit"
 _MESSAGE_LIST = "message/list"
 _GEQS_QUERY = "geqs/query"
 _BINARY_CONTENT_TYPE = "application/octet-stream"
 _HTML_CONTENT_TYPE = "text/html"
 _MESSAGE_SCOPE_MISMATCH = "Message and folder identities do not match"
-_UID_VALIDITY_REQUIRED = "A positive mailbox UID validity is required; refresh folders"
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
-SearchField = Literal["all", "subject", "from", "to", "cc", "body"]
 MessageFilter = Literal["unread", "flagged"]
-_HEADER_PROPERTIES: list[str | dict[str, Any]] = [
-    "uid",
-    "identifier",
-    "mboxRef",
-    "appleThrid",
-    "flags",
-    "stateInternalDate",
-    "rfc822Size",
-    "hasAttachment",
-    "parts",
-    "previewId",
-    *[
-        {
-            "type": "fieldOf",
-            "property": "rfc822HeaderBytes",
-            "value": field,
-            "alias": field.lower(),
-            "decoder": "encodedWords",
-        }
-        for field in ("From", "To", "Cc", "Subject")
-    ],
-]
 
 
 _FLAG_OUTCOME_UNKNOWN = (
@@ -338,168 +336,6 @@ def validate_mail_endpoint(service_root: str) -> None:
         or parsed.fragment
     ):
         raise ValueError("Mail requires a discovered HTTPS endpoint")
-
-
-def _limit(value: int) -> None:
-    """Reject limits outside the supported bounded-query range."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not 1 <= value <= MAX_RESULTS
-    ):
-        raise ValueError(f"limit must be an integer between 1 and {MAX_RESULTS}")
-
-
-def _folder_predicate(folder: MailFolder) -> MailPredicate:
-    """Restrict a query to non-deleted messages in the requested folder."""
-    return MailPredicate(
-        type="eq",
-        expression=MailExpression(property="mboxRef"),
-        value=folder.id,
-        and_=[
-            MailPredicate(
-                type="eq",
-                value=False,
-                expression=MailExpression(
-                    type="fieldOf", property="flags", value="DELETED"
-                ),
-            )
-        ],
-    )
-
-
-def _validate_scan(folder: MailFolder, page_size: int, max_pages: int) -> None:
-    """Validate a scan before checking mailbox identity or reading metadata."""
-    _limit(page_size)
-    if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
-        raise ValueError("max_pages must be a positive integer")
-    if folder.uid_validity is None or folder.uid_validity < 1:
-        raise ValueError(_UID_VALIDITY_REQUIRED)
-
-
-def _filtered_thread_query(
-    folder: MailFolder, filter_by: MailThreadFilter, page_size: int
-) -> MailThreadQuery:
-    """Use browser-observed thread timestamps and projected boolean flag predicates."""
-    timestamp = MailExpression(property="tsMap", type="mapValueOf", value=folder.id)
-    return MailThreadQuery(
-        predicate=MailPredicate(
-            expression=timestamp,
-            type="ge",
-            value=0,
-            and_=[
-                MailPredicate(
-                    expression=MailExpression(
-                        property="flags",
-                        type="fieldOf",
-                        value="SEEN" if filter_by == "unread" else "FLAGGED",
-                    ),
-                    type="eq",
-                    value=filter_by == "flagged",
-                )
-            ],
-        ),
-        orderby=MailOrder(expressions=[timestamp], ascending=False),
-        limit=page_size,
-    )
-
-
-def _check_thread_page(
-    response: ThreadQueryResponse,
-    folder: MailFolder,
-    page_size: int,
-    seen: set[str],
-    markers: set[str],
-) -> None:
-    """Validate an entire cursor page before exposing any of its group identities."""
-    records = response.records
-    if len(records) > page_size:
-        raise MailError(_RESULT_LIMIT_EXCEEDED)
-    if any(folder.id not in record.timestamps for record in records):
-        raise MailError("Mail returned a thread from another folder")
-    ids = {record.id for record in records}
-    if len(ids) != len(records) or ids.intersection(seen):
-        raise MailError("Mail repeated a thread identifier; enumeration is incomplete")
-    marker = response.continuation_marker
-    if marker is not None and (not records or marker in markers):
-        raise MailError("Mail returned a non-progressing thread cursor")
-
-
-def _uid_query(
-    folder: MailFolder,
-    page_size: int,
-    before: int | None,
-    match: MailPredicate | None,
-) -> MailQuery:
-    """Retain the selected scope while adding a strict descending UID boundary."""
-    predicate = _folder_predicate(folder)
-    clauses = list(predicate.and_ or [])
-    if match is not None:
-        clauses.append(match)
-    if before is not None:
-        clauses.append(
-            MailPredicate(
-                type="lt",
-                expression=MailExpression(type="property", property="uid"),
-                value=before,
-            )
-        )
-    return MailQuery(
-        domain="email",
-        properties=_HEADER_PROPERTIES,
-        predicate=predicate.model_copy(update={"and_": clauses}),
-        limit=page_size,
-        orderby=MailOrder(
-            expressions=[MailExpression(type="property", property="uid")]
-        ),
-    )
-
-
-def _search_fields(text: str, field: SearchField, limit: int) -> tuple[str, ...]:
-    """Validate a bounded text query before any request is sent."""
-    _limit(limit)
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("Search text must not be empty")
-    if field not in ("all", "subject", "from", "to", "cc", "body"):
-        raise ValueError("Unsupported search field")
-    return ("subject", "to", "from", "cc", "body") if field == "all" else (field,)
-
-
-def _unique_uid_records(records: list[MailMessageRecord]) -> list[MailMessageRecord]:
-    """Deduplicate exact identities while rejecting contradictory UID mappings."""
-    by_uid: dict[int, MailMessageRecord] = {}
-    identifiers: set[str] = set()
-    for record in records:
-        existing = by_uid.get(record.uid)
-        if existing is not None:
-            if existing.id != record.id:
-                raise MailError("Mail returned conflicting identities for a UID")
-            if (existing.flags, existing.thread_id) != (record.flags, record.thread_id):
-                raise MailError("Mail returned conflicting metadata for a UID")
-            continue
-        if record.id in identifiers:
-            raise MailError("Mail returned one message identifier for multiple UIDs")
-        by_uid[record.uid] = record
-        identifiers.add(record.id)
-    return list(by_uid.values())
-
-
-def _uid_page(
-    records: list[MailMessageRecord], folder: MailFolder, before: int | None, size: int
-) -> list[MailMessageRecord]:
-    """Validate a whole UID page before any of its records can be yielded."""
-    if len(records) > size:
-        raise MailError(_RESULT_LIMIT_EXCEEDED)
-    if any(record.mailbox.id != folder.id for record in records):
-        raise MailError("Mail returned a message from another folder")
-    if before is not None and any(record.uid >= before for record in records):
-        raise MailError("Mail did not honor the UID paging boundary")
-    unique = _unique_uid_records(records)
-    if any(
-        left.uid <= right.uid for left, right in zip(unique, unique[1:], strict=False)
-    ):
-        raise MailError("Mail did not return descending UID order")
-    return unique
 
 
 __all__ = ["MailError", "MailService", "MailWriteRejected", "MailWriteUncertain"]
@@ -771,6 +607,16 @@ class MailService(BaseService):
             threading=source.threading,
         )
 
+    def check_draft(self, draft: MailDraft) -> MailMessage:
+        """Read-only saved-draft preflight, including body/header expectations.
+
+        Return freshly validated metadata without saving, sending or discarding.
+        This reads body/header data, grants no approval and is not atomic with a
+        later edit. It does not reconstruct a draft from a message ID or infer
+        missing sender, recipient, attachment or threading expectations.
+        """
+        return self._draft_writer().checked(draft)
+
     def edit_draft(
         self,
         draft: MailDraft,
@@ -914,6 +760,10 @@ class MailService(BaseService):
             self.params.get("dsid", ""),
         )
 
+    def draft_folder(self) -> MailFolder:
+        """Read the current canonical selectable Drafts identity without saving."""
+        return self._draft_folder(None)
+
     def _draft_folder(self, previous: MailFolder | None) -> MailFolder:
         """The browser's canonical Drafts namespace must be current and selectable."""
         matches = [f for f in self._mailbox_inventory() if f.name == "Drafts"]
@@ -1040,16 +890,7 @@ class MailService(BaseService):
         refer to the old identifier only; fetch new destination metadata before
         another write. No retry or compensating move is performed.
         """
-        if not isinstance(destination, MailFolder):
-            raise ValueError("A discovered destination MailFolder is required")
-        validity = destination.uid_validity
-        if isinstance(validity, bool) or not isinstance(validity, int) or validity < 1:
-            raise ValueError("A positive destination UID validity is required")
-        if isinstance(message, MailMessage) and message.folder.id == destination.id:
-            raise ValueError("Source and destination folders must differ")
-        account_id = self._write_identity(message)
-        self._move_folder(message.folder)
-        self._move_folder(destination)
+        account_id = self.check_move(message, destination)
         request = MoveRequest(
             batchUpdate=(
                 MoveOperation(
@@ -1070,6 +911,26 @@ class MailService(BaseService):
             destination_folder_id=destination.id,
         )
 
+    def check_move(self, message: MailMessage, destination: MailFolder) -> str:
+        """Read-only move preflight; return the validated account identity.
+
+        Checks current source identity and selectable source/destination capabilities.
+        Does not submit a mutation, reserve a destination UID, grant approval, or
+        provide an atomic snapshot. The move method repeats this check before its
+        single submission; callers must not infer post-move identity from preflight.
+        """
+        if not isinstance(destination, MailFolder):
+            raise ValueError("A discovered destination MailFolder is required")
+        validity = destination.uid_validity
+        if isinstance(validity, bool) or not isinstance(validity, int) or validity < 1:
+            raise ValueError("A positive destination UID validity is required")
+        if isinstance(message, MailMessage) and message.folder.id == destination.id:
+            raise ValueError("Source and destination folders must differ")
+        account_id = self._write_identity(message)
+        self._move_folder(message.folder)
+        self._move_folder(destination)
+        return account_id
+
     def delete_permanently(
         self, message: MailMessage, *, confirm: bool = False
     ) -> MailMessageDeletion:
@@ -1081,12 +942,7 @@ class MailService(BaseService):
         """
         if confirm is not True:
             raise ValueError("Permanent message deletion requires confirm=True")
-        if not isinstance(message, MailMessage):
-            raise ValueError("A folder-bound MailMessage is required")
-        if message.folder.name != "Deleted Messages":
-            raise ValueError("Permanent deletion requires the discovered Trash mailbox")
-        account_id = self._write_identity(message)
-        self._move_folder(message.folder)
+        account_id = self.check_delete_permanently(message)
         response = self._submit_update(
             MessageDeleteRequest(destroy=(message.id,)),
             MessageDeleteResponse,
@@ -1105,6 +961,22 @@ class MailService(BaseService):
         return MailMessageDeletion(
             message_id=message.id, folder_id=message.folder.id, uid=message.uid
         )
+
+    def check_delete_permanently(self, message: MailMessage) -> str:
+        """Read-only exact Trash-message preflight; return validated account identity.
+
+        This grants no approval and submits no destruction request. Identity and
+        capability observations are not atomic with a later deletion; the mutation
+        method repeats this check before one submission. No bodies or attachments
+        are read or inferred, and no scan can turn this into bulk deletion.
+        """
+        if not isinstance(message, MailMessage):
+            raise ValueError("A folder-bound MailMessage is required")
+        if message.folder.name != "Deleted Messages":
+            raise ValueError("Permanent deletion requires the discovered Trash mailbox")
+        account_id = self._write_identity(message)
+        self._move_folder(message.folder)
+        return account_id
 
     def _move_folder(self, folder: MailFolder) -> None:
         """Require an exact current namespace and known ordinary-folder semantics."""
